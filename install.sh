@@ -220,6 +220,22 @@ do
 done
 EOT
 
+if file_exists "/etc/systemd/system/clore-hosting.service"; then
+    rm /etc/systemd/system/clore-hosting.service
+fi
+tee -a /etc/systemd/system/clore-hosting.service > /dev/null <<EOT
+[Unit]
+Description=CLORE.AI Hosting service
+
+[Service]
+User=root
+ExecStart=/opt/clore-hosting/service.sh
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+EOT
+
 chmod +x /opt/clore-hosting/service.sh
 systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
 systemctl enable clore-hosting.service
