@@ -1,21 +1,22 @@
 ## Install CLORE.AI hosting
 
-If you want to host on HiveOS check this [Tutorial](https://gitlab.com/cloreai-public/hosting/-/blob/main/hiveos-install.md)
-
 ##### System requirements:
 * Minimum 32 GB disk
 * 4 GB RAM (ideally 16 GB+ ram, becouse it is in most time necessary for most AI workloads)
 * NVIDIA GPU (if multiple per system, they all need to be the same model)
-* Ubuntu Server 22.04
+* Ubuntu Server 18.04+ (Recommended Ubuntu Server 20.04) or HiveOS
 * CUDA 11.7+
 
 ##### Talk about the workloads:
 On clore.ai marketplace users will be able to rent your system for various workloads, some workloads like 3D rendering or ai training will most of the time benefit from faster CPU and more RAM, it is not required by us, but if you will equip your system with more RAM and faster CPU you can ask higher price for it. Also you need to make sure that your system will be able to reach great stability, becouse unnecessary system downtime can cause issue to your customers.
 
-### 1. Install Ubuntu Server 22.04 on your system
+### 1. Install Ubuntu Server 20.04 on your system
 We also recommend to install openssh-server, so you can then connect to the system remotely
 
 ### 2. Install NVIDIA drivers
+
+##### In case of running on Ubuntu
+
 Now you need to install NVIDIA GPU drivers, so connect with ssh to your machine and run command
 
 `ubuntu-drivers list`
@@ -36,6 +37,13 @@ nvidia-driver-418-server
 You need to install latest non server driver, so with this output we will for example do
 `sudo apt install nvidia-driver-520`
 
+##### In case of installing on HiveOS make sure you are running driver with CUDA 11.7+
+
+Example installation on HiveOS
+```
+nvidia-driver-update 515.86.01 --force
+```
+
 ### 3. After finish, reboot machine
 `sudo reboot`
 
@@ -43,11 +51,9 @@ You need to install latest non server driver, so with this output we will for ex
 
 We recommend to switch to root user to do this action
 `sudo -i`
-Then you can clone hosting repository and run the installer
+Then run this one command
 ```
-git clone https://gitlab.com/cloreai-public/hosting
-cd hosting
-./install.sh
+bash <(curl -s https://gitlab.com/cloreai-public/hosting/-/raw/main/install.sh)
 ```
 When everything goes smoothly you will be show INSTALLATION COMPLETE message any you will be prompted to run
 `/opt/clore-hosting/clore.sh --init-token <token>`
