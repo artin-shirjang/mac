@@ -107,7 +107,13 @@ mkdir /opt/clore-hosting/client &>/dev/null
 if [[ "$kernel_version" == *"$hive_str"* ]]; then
   docker pull cloreai/proxy:0.2-hive
   apt remove wireguard-dkms -y &>/dev/null
-  dpkg -i wireguard-dkms_1.0.20200623-hiveos-5.4.0.deb
+  if [[ -f "$filename" ]]; then
+    dpkg -i wireguard-dkms_1.0.20200623-hiveos-5.4.0.deb
+  else
+    curl -L "https://gitlab.com/cloreai-public/hosting/-/raw/py/wireguard-dkms_1.0.20200623-hiveos-5.4.0.deb?ref_type=heads&inline=false" -o /tmp/wireguard-dkms_1.0.20200623-hiveos-5.4.0.deb
+    dpkg -i /tmp/wireguard-dkms_1.0.20200623-hiveos-5.4.0.deb
+    rm /tmp/wireguard-dkms_1.0.20200623-hiveos-5.4.0.deb
+  fi
 fi
 
 folder_exists() {
