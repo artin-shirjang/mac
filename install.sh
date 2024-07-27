@@ -22,6 +22,75 @@ for arg in "$@"; do
 done
 export DEBIAN_FRONTEND=noninteractive
 AUTH_FILE=/opt/clore-hosting/client/auth
+
+usage() {
+    echo "Usage: $0 [--init-token <initialization token>]"
+    exit 1
+}
+
+#!/bin/bash
+
+# Check if the NVIDIA driver is present
+if ! command -v nvidia-smi &> /dev/null
+then
+    echo "NVIDIA driver not found. Exiting."
+    exit 1
+fi
+
+REMOVED_AUTH=false
+INIT_TOKEN=""
+
+while [[ "$#" -gt 0 ]]; do
+    case $1 in
+        --init-token)
+            if [ -n "$2" ]; then
+                INIT_TOKEN="$2"
+                shift
+            else
+                echo "Error: --init-token requires a value."
+                usage
+            fi
+            ;;
+        *)
+            echo "Error: Invalid argument $1"
+            usage
+            ;;
+    esac
+    shift
+done
+
+if [ -n "$INIT_TOKEN" ]; then
+    TOKEN_LENGTH=${#INIT_TOKEN}
+
+    if [ "$TOKEN_LENGTH" -eq 48 ]; then
+        # Check if the auth file exists
+        if [ -f "$AUTH_FILE" ]; then
+            echo "The machine is already authorized."
+            read -p "Do you want to use the new token and remove the existing login? The old authorization cannot be recovered. (y/N): " CONFIRM
+            case $CONFIRM in
+                [Yy]* | [Yy][Ee][Ss])
+                    # Remove the auth file
+                    rm -f $AUTH_FILE
+                    if [ $? -eq 0 ]; then
+                        echo "Existing login removed. New token will be used."
+                        REMOVED_AUTH=true
+                    else
+                        echo "Error: Failed to remove the existing login file."
+                        exit 1
+                    fi
+                    ;;
+                *)
+                    echo "Operation cancelled. Existing login retained."
+                    exit 0
+                    ;;
+            esac
+        fi
+    else
+        echo "Error: Invalid Token"
+        exit 1
+    fi
+fi
+
 if [ -x "$(command -v docker)" ]; then
   apt update -y
   if test -f "$AUTH_FILE"; then
@@ -75,7 +144,7 @@ if [ "$WORKARG" = "true" ]; then
 }' | sudo tee /etc/docker/daemon.json > /dev/null
     systemctl restart docker.service
   fi
-elif test -f "$AUTH_FILE"; then
+elif [ -f "$AUTH_FILE" ] || [ "$REMOVED_AUTH" = true ]; then
     read -p "You have already installed clore hosting software, do you want to upgrade to current version? (yes/no) " yn
 
     case $yn in 
@@ -248,12 +317,18 @@ systemctl enable clore-hosting.service
 systemctl enable docker.service
 systemctl enable docker.socket
 
-if test -f "$AUTH_FILE"; then
+if [ -n "$INIT_TOKEN" ]; then
+  source /opt/clore-hosting/.miniconda/etc/profile.d/conda.sh && conda activate /opt/clore-hosting/.miniconda-env
+  cd /opt/clore-hosting/hosting
+  pip install -r requirements.txt
+  /opt/clore-hosting/clore.sh --init-token "$INIT_TOKEN"
+  systemctl restart clore-hosting.service
+elif test -f "$AUTH_FILE"; then
   source /opt/clore-hosting/.miniconda/etc/profile.d/conda.sh && conda activate /opt/clore-hosting/.miniconda-env
   cd /opt/clore-hosting/hosting
   pip install -r requirements.txt
   systemctl restart clore-hosting.service
-  echo "Your machine is updated to latest hosting software (v5.1)"
+  echo "Your machine is updated to latest hosting software (v5.2.2)"
 else
   source /opt/clore-hosting/.miniconda/etc/profile.d/conda.sh && conda activate /opt/clore-hosting/.miniconda-env
   cd /opt/clore-hosting/hosting
