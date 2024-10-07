@@ -100,7 +100,7 @@ if [ -x "$(command -v docker)" ]; then
   fi
 else
     apt update -y
-    apt install ca-certificates curl gnupg lsb-release git tar speedtest-cli ufw -y
+    apt install ca-certificates curl gnupg lsb-release git tar speedtest-cli ufw gnupg2 -y
     mkdir -p /etc/apt/keyrings
     curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
     echo \
