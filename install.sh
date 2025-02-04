@@ -91,6 +91,10 @@ if [ -n "$INIT_TOKEN" ]; then
     fi
 fi
 
+if [ -f "/usr/sbin/iptables-legacy" ]; then
+    update-alternatives --set iptables /usr/sbin/iptables-legacy
+fi
+
 if [ -x "$(command -v docker)" ]; then
   apt update -y
   if test -f "$AUTH_FILE"; then
@@ -112,8 +116,8 @@ else
 fi
 if [ -x "$(command -v docker)" ]; then
   docker network create   --driver=bridge   --subnet=172.18.0.0/16   --ip-range=172.18.0.0/16   --gateway=172.18.0.1   clore-br0 &>/dev/null
-  docker pull cloreai/ubuntu20.04-jupyter
-  docker pull cloreai/proxy:0.2
+  docker pull cloreai/jupyter:ubuntu24.04-v2
+  docker pull cloreai/openvpn-proxy:0.1
 else
   echo "docker instalation failure" && exit
 fi
@@ -173,17 +177,6 @@ mkdir /opt/clore-hosting/startup_scripts &>/dev/null
 mkdir /opt/clore-hosting/wireguard &>/dev/null
 mkdir /opt/clore-hosting/wireguard/configs &>/dev/null
 mkdir /opt/clore-hosting/client &>/dev/null
-if [[ "$kernel_version" == *"$hive_str"* ]]; then
-  docker pull cloreai/proxy:0.2-hive
-  apt remove wireguard-dkms -y &>/dev/null
-  if [[ -f "$filename" ]]; then
-    dpkg -i wireguard-dkms_1.0.20200623-hiveos-5.4.0.deb
-  else
-    curl -L "https://gitlab.com/cloreai-public/hosting/-/raw/py/wireguard-dkms_1.0.20200623-hiveos-5.4.0.deb?ref_type=heads&inline=false" -o /tmp/wireguard-dkms_1.0.20200623-hiveos-5.4.0.deb
-    dpkg -i /tmp/wireguard-dkms_1.0.20200623-hiveos-5.4.0.deb
-    rm /tmp/wireguard-dkms_1.0.20200623-hiveos-5.4.0.deb
-  fi
-fi
 
 folder_exists() {
     if [ -d "$1" ]; then
@@ -328,7 +321,7 @@ elif test -f "$AUTH_FILE"; then
   cd /opt/clore-hosting/hosting
   pip install -r requirements.txt
   systemctl restart clore-hosting.service
-  echo "Your machine is updated to latest hosting software (v5.2.2)"
+  echo "Your machine is updated to latest hosting software (v6.0.0)"
 else
   source /opt/clore-hosting/.miniconda/etc/profile.d/conda.sh && conda activate /opt/clore-hosting/.miniconda-env
   cd /opt/clore-hosting/hosting
