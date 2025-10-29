@@ -70,7 +70,7 @@ When the installation completes, you’ll see INSTALLATION COMPLETE and be promp
 `/opt/clore-hosting/clore.sh --init-token <token>`
 You’ll get this token from clore.ai when you create your server.
 
-### 5 Reboot again
+### 5. Reboot again
 
 After you successfully connect your machine to CLORE.AI, perform one final reboot. The machine should appear as Running in your dashboard, where you can set the rental price and adjust availability.
 
