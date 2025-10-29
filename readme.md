@@ -1,27 +1,33 @@
-## Install CLORE.AI hosting
+# Install CLORE.AI Hosting
 
-##### System requirements:
-* Minimum 32 GB disk
-* 4 GB RAM (ideally 16 GB+ ram, becouse it is in most time necessary for most AI workloads)
-* NVIDIA GPU (if multiple per system, they all need to be the same model)
-* Ubuntu Server 18.04+ (Recommended Ubuntu Server 20.04) or HiveOS
-* CUDA 11.7+
+## System requirements
 
-##### Talk about the workloads:
-On clore.ai marketplace users will be able to rent your system for various workloads, some workloads like 3D rendering or ai training will most of the time benefit from faster CPU and more RAM, it is not required by us, but if you will equip your system with more RAM and faster CPU you can ask higher price for it. Also you need to make sure that your system will be able to reach great stability, becouse unnecessary system downtime can cause issue to your customers.
+* Ubuntu Server 18.04+ (Recommended Ubuntu Server 24.04+) or HiveOS
+* GPU: NVIDIA
+* CUDA: 11.7+ (Recommended 13.0+)
+* RAM: Minimum 4 GB (16 GB+ recommended — many AI workloads benefit from more memory)
+* Disk: Minimum 32 GB
 
-### 1. Install Ubuntu Server 20.04 on your system
-We also recommend to install openssh-server, so you can then connect to the system remotely
+## About the workloads
+
+CLORE.AI lets customers rent your system for everything from everyday tasks to heavy 3D rendering and AI training. These intensive workloads often benefit from faster CPUs and extra RAM. You’re not required to upgrade, but higher specs can earn you a higher price. Above all, maintain excellent uptime—any avoidable downtime can create problems for your customers.
+
+## Step-by-step installation
+
+### 1. Install Ubuntu Server 24.04+ on your system
+
+We also recommend installing openssh-server so you can connect to the system remotely.
 
 ### 2. Install NVIDIA drivers
 
-##### In case of running on Ubuntu
+#### If you’re running Ubuntu
 
-Now you need to install NVIDIA GPU drivers, so connect with ssh to your machine and run command
+Connect over SSH and list available drivers:
 
 `ubuntu-drivers list`
 
-Possible output:
+Example output:
+
 ```
 nvidia-driver-515
 nvidia-driver-510-server
@@ -34,34 +40,42 @@ nvidia-driver-510
 nvidia-driver-450-server
 nvidia-driver-418-server
 ```
-You need to install latest non server driver, so with this output we will for example do
+
+Install the latest non-server driver. For the list above:
 `sudo apt install nvidia-driver-520`
 
-##### In case of installing on HiveOS make sure you are running driver with CUDA 11.7+
+#### If you’re using HiveOS (ensure CUDA 11.7+)
 
-Example installation on HiveOS
+Example:
+
 ```
 nvidia-driver-update 515.86.01 --force
 ```
 
-### 3. After finish, reboot machine
+### 3. Reboot
+
 `sudo reboot`
 
-### 4. Install clore.ai hosting server
+### 4. Install the CLORE.AI Hosting
 
-We recommend to switch to root user to do this action
+Switch to root:
 `sudo -i`
-Then run this one command
+
+Run the installer:
 ```
 bash <(curl -s https://gitlab.com/cloreai-public/hosting/-/raw/main/install.sh)
 ```
-When everything goes smoothly you will be show INSTALLATION COMPLETE message any you will be prompted to run
+
+When the installation completes, you’ll see INSTALLATION COMPLETE and be prompted to run:
 `/opt/clore-hosting/clore.sh --init-token <token>`
-you will get then token from clore.ai when you create server
+You’ll get this token from clore.ai when you create your server.
 
-### 5 Reboot
-After you succesfully connect your machine to clore.ai, you will do one final reboot and the machine should appear in your dashboard as running, you can set the price for what you will rent the machine and change it's availability
+### 5 Reboot again
 
-##### Final note
-Don't turn off your machine when it is rented, it is computing service for someone else, you yourself whould not be happy if you will be for example training some ai model on some remote server and it just went offline, so please if you want to turn off your machine to move it somewhere else or to make maintainance, please firstly set it's availability to not available in settings and wait until the machine will not be rented.
-On the same note we recommend to enable power on on AC power loss in bios, so when the power will be down and then gets back up the system will automatically start up reducing downtime
+After you successfully connect your machine to CLORE.AI, perform one final reboot. The machine should appear as Running in your dashboard, where you can set the rental price and adjust availability.
+
+## Final note (uptime & maintenance)
+
+Do not power off your machine while it’s rented. If you need to shut it down for maintenance or to move it, first set its availability to "Not available" in the settings and wait until it’s no longer rented.
+
+We also recommend enabling “Power on after AC power loss” in your BIOS, so the system automatically starts when power is restored—this helps minimize downtime.

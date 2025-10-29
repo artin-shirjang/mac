@@ -1,6 +1,22 @@
 #!/bin/bash
 
+export DEBIAN_FRONTEND=noninteractive
 CLORE_HOSTING_DIRECTORY="/opt/clore-hosting"
+AUTH_FILE=/opt/clore-hosting/client/auth
+REMOVED_AUTH=false
+INIT_TOKEN=""
+
+WORKARG="false"
+for arg in "$@"; do
+  if [ "$arg" = "-nq" ]; then
+    WORKARG="true"
+  fi
+done
+
+usage() {
+    echo "Usage: $0 [--init-token <initialization token>]"
+    exit 1
+}
 
 if [ "$EUID" -ne 0 ]
   then echo "Please run as root"
@@ -14,31 +30,22 @@ if [ "$(awk -F= '/^NAME/{print $2}' /etc/os-release)" != '"Ubuntu"' ]
   then echo "Only ubuntu is supported distro"
   exit
 fi
-WORKARG="false"
-for arg in "$@"; do
-  if [ "$arg" = "-nq" ]; then
-    WORKARG="true"
-  fi
-done
-export DEBIAN_FRONTEND=noninteractive
-AUTH_FILE=/opt/clore-hosting/client/auth
-
-usage() {
-    echo "Usage: $0 [--init-token <initialization token>]"
-    exit 1
-}
-
-#!/bin/bash
-
-# Check if the NVIDIA driver is present
 if ! command -v nvidia-smi &> /dev/null
 then
-    echo "NVIDIA driver not found. Exiting."
+    echo "NVIDIA driver not found."
+    echo ""
+    echo "Use:"
+    echo "ubuntu-drivers list"
+    echo ""
+    echo "Possible output:"
+    echo "nvidia-driver-520"
+    echo "nvidia-driver-520-server"
+    echo ""
+    echo "Install latest non-server drivers:"
+    echo "sudo apt install nvidia-driver-520"
     exit 1
 fi
 
-REMOVED_AUTH=false
-INIT_TOKEN=""
 
 while [[ "$#" -gt 0 ]]; do
     case $1 in
@@ -240,8 +247,12 @@ if folder_exists "$CLORE_HOSTING_DIRECTORY/hosting"; then
 fi
 git clone https://git.clore.ai/clore/hosting.git
 if [ $? -ne 0 ]; then
-    echo "cloning https://git.clore.ai/clore/hosting.git failed. Exiting the script."
-    exit 1
+    echo "cloning https://git.clore.ai/clore/hosting.git failed. Trying fallback repository..."
+    git clone https://gitlab.com/cloreai-public/hosting-sw hosting
+    if [ $? -ne 0 ]; then
+        echo "cloning https://gitlab.com/cloreai-public/hosting-sw failed. Exiting the script."
+        exit 1
+    fi
 fi
 
 cd hosting
