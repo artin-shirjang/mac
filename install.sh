@@ -1,6 +1,22 @@
 #!/bin/bash
 
+export DEBIAN_FRONTEND=noninteractive
 CLORE_HOSTING_DIRECTORY="/opt/clore-hosting"
+AUTH_FILE=/opt/clore-hosting/client/auth
+REMOVED_AUTH=false
+INIT_TOKEN=""
+
+WORKARG="false"
+for arg in "$@"; do
+  if [ "$arg" = "-nq" ]; then
+    WORKARG="true"
+  fi
+done
+
+usage() {
+    echo "Usage: $0 [--init-token <initialization token>]"
+    exit 1
+}
 
 if [ "$EUID" -ne 0 ]
   then echo "Please run as root"
@@ -14,31 +30,22 @@ if [ "$(awk -F= '/^NAME/{print $2}' /etc/os-release)" != '"Ubuntu"' ]
   then echo "Only ubuntu is supported distro"
   exit
 fi
-WORKARG="false"
-for arg in "$@"; do
-  if [ "$arg" = "-nq" ]; then
-    WORKARG="true"
-  fi
-done
-export DEBIAN_FRONTEND=noninteractive
-AUTH_FILE=/opt/clore-hosting/client/auth
-
-usage() {
-    echo "Usage: $0 [--init-token <initialization token>]"
-    exit 1
-}
-
-#!/bin/bash
-
-# Check if the NVIDIA driver is present
 if ! command -v nvidia-smi &> /dev/null
 then
-    echo "NVIDIA driver not found. Exiting."
+    echo "NVIDIA driver not found."
+    echo ""
+    echo "Use:"
+    echo -e "\e[33mubuntu-drivers list\e[0m"
+    echo ""
+    echo "Possible output:"
+    echo -e "\e[33mnvidia-driver-520\e[0m"
+    echo -e "\e[33mnvidia-driver-520-server\e[0m"
+    echo ""
+    echo "Install latest non-server drivers:"
+    echo -e "\e[33msudo apt install nvidia-driver-520\e[0m"
     exit 1
 fi
 
-REMOVED_AUTH=false
-INIT_TOKEN=""
 
 while [[ "$#" -gt 0 ]]; do
     case $1 in
@@ -119,20 +126,37 @@ if [ -x "$(command -v docker)" ]; then
   docker pull cloreai/jupyter:ubuntu24.04-v2
   docker pull cloreai/openvpn-proxy:0.1
 else
-  echo "docker instalation failure" && exit
+  echo "docker installation failure" && exit
 fi
-kernel_version=$(uname -r)
-hive_str='hiveos'
-distribution=$(. /etc/os-release;echo $ID$VERSION_ID) \
-      && curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | sudo gpg --dearmor --yes -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg \
-      && curl -s -L https://nvidia.github.io/libnvidia-container/$distribution/libnvidia-container.list | \
-            sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' | \
-            sudo tee /etc/apt/sources.list.d/nvidia-container-toolkit.list
+
+# Installing nvidia-docker2
+distribution=$(. /etc/os-release;echo $ID$VERSION_ID)
+url_distro="https://nvidia.github.io/libnvidia-container/$distribution/libnvidia-container.list"
+url_generic="https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list"
+
+write_list() {
+  curl -fsSL "$1" \
+  | sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' \
+  | sudo tee /etc/apt/sources.list.d/nvidia-container-toolkit.list > /dev/null
+}
+
+curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey \
+  | sudo gpg --dearmor --yes -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
+
+if [ "$(curl -fsSL -o /dev/null -w '%{http_code}' "$url_distro" || true)" = "200" ]; then
+  write_list "$url_distro"
+  echo "Added NVIDIA repo for $distribution"
+else
+  write_list "$url_generic"
+  echo "Distro path 404; added generic stable repo"
+fi
+
 apt update
 apt install -y nvidia-docker2
+
+
+
 apt remove nodejs -y
-#curl -sL https://deb.nodesource.com/setup_16.x | sudo bash -
-#apt install nodejs -y
 if [ "$WORKARG" = "true" ]; then
   if test -f "$AUTH_FILE"; then
     echo ''
@@ -151,7 +175,7 @@ if [ "$WORKARG" = "true" ]; then
 elif [ -f "$AUTH_FILE" ] || [ "$REMOVED_AUTH" = true ]; then
     read -p "You have already installed clore hosting software, do you want to upgrade to current version? (yes/no) " yn
 
-    case $yn in 
+    case $yn in
     	yes ) echo ok, we will proceed;;
       y ) echo ok, we will proceed;;
     	no ) echo exiting...;
@@ -240,8 +264,12 @@ if folder_exists "$CLORE_HOSTING_DIRECTORY/hosting"; then
 fi
 git clone https://git.clore.ai/clore/hosting.git
 if [ $? -ne 0 ]; then
-    echo "cloning https://git.clore.ai/clore/hosting.git failed. Exiting the script."
-    exit 1
+    echo "cloning https://git.clore.ai/clore/hosting.git failed. Trying fallback repository..."
+    git clone https://gitlab.com/cloreai-public/hosting-sw hosting
+    if [ $? -ne 0 ]; then
+        echo "cloning https://gitlab.com/cloreai-public/hosting-sw failed. Exiting the script."
+        exit 1
+    fi
 fi
 
 cd hosting
@@ -282,7 +310,7 @@ do
             echo "Installing dependencies..."
             pip install -r requirements.txt
         fi
-        
+
         # Run the hosting software
         python3 hosting.py --service
     fi
