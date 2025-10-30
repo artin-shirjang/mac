@@ -28,7 +28,7 @@ Connect over SSH and list available drivers:
 
 Example output:
 
-```
+``` bash
 nvidia-driver-515
 nvidia-driver-510-server
 nvidia-driver-390
@@ -48,7 +48,7 @@ Install the latest non-server driver. For the list above:
 
 Example:
 
-```
+``` bash
 nvidia-driver-update 515.86.01 --force
 ```
 
@@ -62,7 +62,8 @@ Switch to root:
 `sudo -i`
 
 Run the installer:
-```
+
+``` bash
 bash <(curl -s https://gitlab.com/cloreai-public/hosting/-/raw/main/install.sh)
 ```
 
