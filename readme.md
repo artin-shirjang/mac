@@ -64,7 +64,7 @@ Switch to root:
 Run the installer:
 
 ``` bash
-bash <(curl -s https://gitlab.com/cloreai-public/hosting/-/raw/main/install.sh)
+bash <(curl -s https://gitlab.com/cloreai-public/hosting-agent-installer/-/raw/legacy/install.sh)
 ```
 
 When the installation completes, you’ll see INSTALLATION COMPLETE and be prompted to run:

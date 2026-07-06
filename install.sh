@@ -262,12 +262,12 @@ cd $CLORE_HOSTING_DIRECTORY
 if folder_exists "$CLORE_HOSTING_DIRECTORY/hosting"; then
     rm -rf "$CLORE_HOSTING_DIRECTORY/hosting"
 fi
-git clone https://git.clore.ai/clore/hosting.git
+git clone -b legacy https://gitlab.com/cloreai-public/hosting-agent.git hosting
 if [ $? -ne 0 ]; then
-    echo "cloning https://git.clore.ai/clore/hosting.git failed. Trying fallback repository..."
-    git clone https://gitlab.com/cloreai-public/hosting-sw hosting
+    echo "cloning https://gitlab.com/cloreai-public/hosting-agent.git failed. Trying fallback repository..."
+    git clone https://git.clore.ai/clore/hosting.git
     if [ $? -ne 0 ]; then
-        echo "cloning https://gitlab.com/cloreai-public/hosting-sw failed. Exiting the script."
+        echo "cloning https://git.clore.ai/clore/hosting.git failed. Exiting the script."
         exit 1
     fi
 fi
