@@ -1,363 +1,1298 @@
-#!/bin/bash
+#!/usr/bin/env bash
+
+# Exit codes (for automation wrappers — Ansible, cloud-init, CI):
+#   0  success
+#   1  failure
+
+set -Eeuo pipefail
+shopt -s inherit_errexit
+IFS=$'\n\t'
+umask 0022
 
 export DEBIAN_FRONTEND=noninteractive
-CLORE_HOSTING_DIRECTORY="/opt/clore-hosting"
-AUTH_FILE=/opt/clore-hosting/client/auth
-REMOVED_AUTH=false
-INIT_TOKEN=""
 
-WORKARG="false"
-for arg in "$@"; do
-  if [ "$arg" = "-nq" ]; then
-    WORKARG="true"
+readonly RUNTIME_DIR=/run/clore-hosting
+readonly LOCK_FILE="$RUNTIME_DIR/install.lock"
+readonly LOG_FILE=/var/log/clore-install.log
+
+readonly CLORE_DIR=/opt/clore-hosting
+readonly AUTH_FILE="$CLORE_DIR/client/auth"
+
+readonly JUPYTER_IMAGE=cloreai/jupyter:ubuntu24.04-v2
+readonly PROXY_IMAGE=cloreai/openvpn-proxy:0.1
+
+readonly DOCKER_BRIDGE_NAME=clore-br0
+readonly DOCKER_BRIDGE_SUBNET=172.18.0.0/16
+readonly DOCKER_BRIDGE_GATEWAY=172.18.0.1
+
+readonly HOSTING_REPO=https://gitlab.com/cloreai-public/hosting-agent
+readonly HOSTING_REF=v23.0-beta.1
+
+readonly MINIMUM_UBUNTU_MAJOR=22
+readonly INIT_TOKEN_LENGTH=48
+readonly INIT_TOKEN_REGEX="^[A-Za-z0-9_-]{${INIT_TOKEN_LENGTH}}$"
+readonly PYTHON_VERSION=3.13
+readonly UV_VERSION=0.11.16
+readonly UV_INSTALL_DIR="$CLORE_DIR/.uv"
+readonly UV_BIN="$UV_INSTALL_DIR/uv"
+readonly VENV_DIR="$CLORE_DIR/.venv"
+readonly UV_PYTHON_DIR="$CLORE_DIR/.uv-python"
+readonly UV_INSTALLER_URL="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz"
+readonly UV_INSTALLER_SHA256=74947fe2c03315cf07e82ab3acc703eddef01aba4d5232a98e4c6825ec116131
+
+readonly DOCKER_REPO_BASE=https://download.docker.com/linux/ubuntu
+readonly NVIDIA_REPO_BASE=https://nvidia.github.io/libnvidia-container
+
+readonly DOCKER_KEYRING=/etc/apt/keyrings/docker.gpg
+readonly DOCKER_LIST=/etc/apt/sources.list.d/docker.list
+
+readonly NVIDIA_KEYRING=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
+readonly NVIDIA_LIST=/etc/apt/sources.list.d/nvidia-container-toolkit.list
+
+readonly SYSTEMD_SERVICE=clore-hosting.service
+readonly SYSTEMD_UNIT="/etc/systemd/system/$SYSTEMD_SERVICE"
+
+readonly INSTALLER_REPO=https://gitlab.com/cloreai-public/hosting-agent-installer
+readonly CHANNEL_FILE="$CLORE_DIR/.channel"
+readonly INSTALLER_REV_FILE="$CLORE_DIR/.installer-rev"
+readonly UPDATE_CHECK_SCRIPT="$CLORE_DIR/check-update.sh"
+readonly UPDATE_LOG=/var/log/clore-update.log
+readonly UPDATE_LOCK_FILE="$RUNTIME_DIR/update.lock"
+readonly UPDATE_SERVICE=clore-update.service
+readonly UPDATE_TIMER=clore-update.timer
+readonly UPDATE_SERVICE_UNIT="/etc/systemd/system/$UPDATE_SERVICE"
+readonly UPDATE_TIMER_UNIT="/etc/systemd/system/$UPDATE_TIMER"
+
+NETWORK_PROBES=(
+  "Docker apt repo|https://download.docker.com/linux/ubuntu/gpg"
+  "NVIDIA apt repo|https://nvidia.github.io/libnvidia-container/gpgkey"
+  "GitHub (uv release)|https://github.com/astral-sh/uv/releases/"
+  "GitLab (hosting repo)|https://gitlab.com/cloreai-public/hosting-agent"
+  "Docker Hub registry|https://registry-1.docker.io/v2/"
+  "clore.ai API|https://api.clore.ai/server-config.json"
+)
+readonly NETWORK_PROBES
+
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  readonly C_CYAN=$'\033[36m'
+  readonly C_YELLOW=$'\033[33m'
+  readonly C_RED=$'\033[31m'
+  readonly C_GREEN=$'\033[32m'
+  readonly C_MAGENTA=$'\033[35m'
+  readonly C_STEP=$'\033[1;36m'
+  readonly C_DIM=$'\033[2m'
+  readonly C_BOLD=$'\033[1m'
+  readonly C_RESET=$'\033[0m'
+else
+  readonly C_CYAN=
+  readonly C_YELLOW=
+  readonly C_RED=
+  readonly C_GREEN=
+  readonly C_MAGENTA=
+  readonly C_STEP=
+  readonly C_DIM=
+  readonly C_BOLD=
+  readonly C_RESET=
+fi
+
+INIT_TOKEN=""
+CHANNEL=""
+TMP_FILES=()
+LOCK_FD=
+
+STEP=0
+SPINNER_PID=
+SPINNER_FD=
+
+INSTALL_PHASES=(
+  "Running preflight checks:phase_preflight"
+  "Installing base packages:install_base_packages"
+  "Checking NVIDIA GPU:ensure_nvidia_gpu"
+  "Checking NVIDIA driver:ensure_nvidia_driver"
+  "Checking iptables NAT backend:ensure_iptables_nat"
+  "Installing Docker:install_docker"
+  "Installing NVIDIA container runtime:install_nvidia_runtime"
+  "Configuring docker for NVIDIA runtime:configure_docker_for_nvidia"
+  "Creating Docker bridge network:ensure_docker_bridge"
+  "Setting up install directories:ensure_layout"
+  "Syncing hosting agent repo:sync_hosting_repo"
+  "Installing uv:install_uv"
+  "Creating Python ${PYTHON_VERSION} environment:ensure_python_env"
+  "Installing Python dependencies:install_python_deps"
+  "Writing service files:phase_systemd"
+  "Enabling services:phase_enable"
+  "Installing auto-updater:phase_updater"
+  "Pre-pulling container images:prepull_images"
+  "Finalising installation:finalize_install"
+)
+readonly INSTALL_PHASES
+readonly TOTAL_STEPS=${#INSTALL_PHASES[@]}
+
+clear_term_line() {
+  { printf '\r\033[K' >&3; } 2>/dev/null || true
+}
+
+log()   { clear_term_line; printf '%s[clore-install]%s %s\n' "$C_CYAN" "$C_RESET" "$*"; }
+warn()  { clear_term_line; printf '%s[clore-install]   ⚠ %s%s\n' "$C_YELLOW" "$*" "$C_RESET" >&2; }
+err()   { clear_term_line; printf '%s[clore-install]   ✗ %s%s\n' "$C_RED"    "$*" "$C_RESET" >&2; }
+die()   { err "$*"; exit 1; }
+
+task_start() {
+  clear_term_line
+  printf '%s[clore-install]   → %s...%s\n' "$C_DIM" "$1" "$C_RESET"
+}
+
+task_ok() {
+  clear_term_line
+  printf '%s[clore-install]   ✓ %s%s\n' "$C_GREEN" "$1" "$C_RESET"
+}
+
+progress_bar() {
+  local current=$1 total=$2 width=14
+  local filled=$(( current * width / total ))
+  local i bar=""
+  for (( i=0; i<filled; i++ )); do bar+="█"; done
+  for (( i=filled; i<width; i++ )); do bar+="░"; done
+  printf '%s' "$bar"
+}
+
+start_spinner() {
+  local color=${1:-$C_CYAN}
+  local start
+  start=$(date +%s)
+
+  if { exec {SPINNER_FD}>/dev/tty; } 2>/dev/null; then
+    (
+      trap - ERR
+      set +eE
+      local chars=$'|/-\x5c'
+      local i=0
+      sleep 3
+      while true; do
+        printf '\r\033[K%s[clore-install]   %s (%ds)%s' \
+          "$color" "${chars:i:1}" "$(( $(date +%s) - start ))" "$C_RESET" >&"$SPINNER_FD"
+        i=$(( (i + 1) % ${#chars} ))
+        sleep 0.25
+      done
+    ) &
+    SPINNER_PID=$!
+  else
+    SPINNER_FD=
+    (
+      trap - ERR
+      set +eE
+      sleep 30
+      while true; do
+        printf '%s[clore-install]   ... still working (%ds)%s\n' \
+          "$color" "$(( $(date +%s) - start ))" "$C_RESET"
+        sleep 30
+      done
+    ) &
+    SPINNER_PID=$!
   fi
-done
+  disown "$SPINNER_PID" 2>/dev/null || true
+}
+
+stop_spinner() {
+  if [[ -n "${SPINNER_PID:-}" ]]; then
+    kill "$SPINNER_PID" 2>/dev/null || true
+    wait "$SPINNER_PID" 2>/dev/null || true
+    SPINNER_PID=
+  fi
+  if [[ -n "${SPINNER_FD:-}" ]]; then
+    { printf '\r\033[K' >&"$SPINNER_FD"; } 2>/dev/null || true
+    exec {SPINNER_FD}>&-
+    SPINNER_FD=
+  fi
+}
+
+step() {
+  stop_spinner
+  STEP=$((STEP + 1))
+  clear_term_line
+  printf '%s[clore-install] %s  %d/%d  %s%s\n' \
+    "$C_STEP" "$(progress_bar "$STEP" "$TOTAL_STEPS")" \
+    "$STEP" "$TOTAL_STEPS" "$*" "$C_RESET"
+  start_spinner "$C_STEP"
+}
+
+silently() {
+  "$@" >>"$LOG_FILE" 2>&1
+}
 
 usage() {
-    echo "Usage: $0 [--init-token <initialization token>]"
-    exit 1
+  cat <<EOF
+Usage: $0 [OPTIONS]
+
+Installs and configures the CLORE.AI hosting agent.
+
+Options:
+  --init-token <token>        Register the host using the given 48-char token.
+  --channel <main|dev>        Auto-update channel to track (default: main).
+  -h, --help                  Show this help and exit.
+
+Logs are written to /var/log/clore-install.log on every run.
+
+Behavior on re-run:
+  * If an existing auth file is found and a new --init-token is supplied,
+    the existing registration is replaced; if registration fails, the
+    previous auth is restored.
+  * If an existing auth file is found and no --init-token is supplied,
+    the hosting agent is silently upgraded to the latest version.
+  * The NVIDIA driver is checked via 'nvidia-smi'; if it's missing or
+    reports no GPUs the installer exits with hints for installing one.
+    If 'ubuntu-drivers' recommends a newer major version than what's
+    installed, a warning is printed (the install still proceeds).
+  * Docker engine, nvidia-container-toolkit, and base apt packages are
+    upgraded via apt-get install. Container images are re-pulled.
+  * uv and the Python ${PYTHON_VERSION} venv at $VENV_DIR are reinstalled
+    when the pinned versions in this script no longer match what is on disk.
+EOF
 }
 
-if [ "$EUID" -ne 0 ]
-  then echo "Please run as root"
-  exit
-fi
-if [ "$(uname -m)" != "x86_64" ]
-  then echo "Your system type needs to be x86_64"
-  exit
-fi
-if [ "$(awk -F= '/^NAME/{print $2}' /etc/os-release)" != '"Ubuntu"' ]
-  then echo "Only ubuntu is supported distro"
-  exit
-fi
-if ! command -v nvidia-smi &> /dev/null
-then
-    echo "NVIDIA driver not found."
-    echo ""
-    echo "Use:"
-    echo -e "\e[33mubuntu-drivers list\e[0m"
-    echo ""
-    echo "Possible output:"
-    echo -e "\e[33mnvidia-driver-520\e[0m"
-    echo -e "\e[33mnvidia-driver-520-server\e[0m"
-    echo ""
-    echo "Install latest non-server drivers:"
-    echo -e "\e[33msudo apt install nvidia-driver-520\e[0m"
-    exit 1
-fi
-
-
-while [[ "$#" -gt 0 ]]; do
-    case $1 in
-        --init-token)
-            if [ -n "$2" ]; then
-                INIT_TOKEN="$2"
-                shift
-            else
-                echo "Error: --init-token requires a value."
-                usage
-            fi
-            ;;
-        *)
-            echo "Error: Invalid argument $1"
-            usage
-            ;;
+parse_args() {
+  while (( $# )); do
+    case "$1" in
+      --init-token)
+        [[ -n "${2:-}" ]] || die "--init-token requires a value"
+        INIT_TOKEN="${2//[[:space:]]/}"
+        shift 2 ;;
+      --channel)
+        [[ -n "${2:-}" ]] || die "--channel requires a value"
+        case "$2" in
+          main|dev) CHANNEL="$2" ;;
+          *) die "invalid --channel '$2' (expected main or dev)" ;;
+        esac
+        shift 2 ;;
+      -h|--help)
+        usage; exit 0 ;;
+      *)
+        err "Unknown argument: $1"
+        usage
+        exit 1 ;;
     esac
-    shift
-done
+  done
+}
 
-if [ -n "$INIT_TOKEN" ]; then
-    TOKEN_LENGTH=${#INIT_TOKEN}
+cleanup() {
+  stop_spinner
+  for f in "${TMP_FILES[@]}"; do
+    [[ -e "$f" ]] && rm -f -- "$f"
+  done
+}
 
-    if [ "$TOKEN_LENGTH" -eq 48 ]; then
-        # Check if the auth file exists
-        if [ -f "$AUTH_FILE" ]; then
-            echo "The machine is already authorized."
-            read -p "Do you want to use the new token and remove the existing login? The old authorization cannot be recovered. (y/N): " CONFIRM
-            case $CONFIRM in
-                [Yy]* | [Yy][Ee][Ss])
-                    # Remove the auth file
-                    rm -f $AUTH_FILE
-                    if [ $? -eq 0 ]; then
-                        echo "Existing login removed. New token will be used."
-                        REMOVED_AUTH=true
-                    else
-                        echo "Error: Failed to remove the existing login file."
-                        exit 1
-                    fi
-                    ;;
-                *)
-                    echo "Operation cancelled. Existing login retained."
-                    exit 0
-                    ;;
-            esac
-        fi
-    else
-        echo "Error: Invalid Token"
-        exit 1
-    fi
-fi
+acquire_lock() {
+  install -d -m 0700 "$RUNTIME_DIR"
+  exec {LOCK_FD}>"$LOCK_FILE"
+  flock -n "$LOCK_FD" || die "another install is already running (lock: $LOCK_FILE)"
+}
 
-if [ -f "/usr/sbin/iptables-legacy" ]; then
-    update-alternatives --set iptables /usr/sbin/iptables-legacy
-fi
-
-if [ -x "$(command -v docker)" ]; then
-  apt update -y
-  if test -f "$AUTH_FILE"; then
-    echo '...'
-  else
-    apt upgrade -y
+setup_logging() {
+  install -d -m 0755 "$(dirname "$LOG_FILE")"
+  if [[ -s "$LOG_FILE" ]]; then
+    mv -f "$LOG_FILE" "${LOG_FILE}.prev"
   fi
-else
-    apt update -y
-    apt install ca-certificates curl gnupg lsb-release git tar speedtest-cli ufw gnupg2 -y
-    mkdir -p /etc/apt/keyrings
-    curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
-    echo \
-  "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu \
-  $(lsb_release -cs) stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
-    chmod a+r /etc/apt/keyrings/docker.gpg
-    apt update -y
-    apt install docker-ce docker-ce-cli containerd.io docker-compose-plugin -y
-fi
-if [ -x "$(command -v docker)" ]; then
-  docker network create   --driver=bridge   --subnet=172.18.0.0/16   --ip-range=172.18.0.0/16   --gateway=172.18.0.1   clore-br0 &>/dev/null
-  docker pull cloreai/jupyter:ubuntu24.04-v2
-  docker pull cloreai/openvpn-proxy:0.1
-else
-  echo "docker installation failure" && exit
-fi
-
-# Installing nvidia-docker2
-distribution=$(. /etc/os-release;echo $ID$VERSION_ID)
-url_distro="https://nvidia.github.io/libnvidia-container/$distribution/libnvidia-container.list"
-url_generic="https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list"
-
-write_list() {
-  curl -fsSL "$1" \
-  | sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' \
-  | sudo tee /etc/apt/sources.list.d/nvidia-container-toolkit.list > /dev/null
+  install -m 0600 /dev/null "$LOG_FILE"
+  exec 3>&1
+  exec > >(tee >(stdbuf -oL sed 's/\x1b\[[0-9;]*m//g' >> "$LOG_FILE")) 2>&1
+  silently printf '[clore-install] === install started %s (pid %d) ===\n' "$(date -Is)" "$$"
 }
 
-curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey \
-  | sudo gpg --dearmor --yes -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
+on_error() {
+  local exit_code=$?
+  local lineno=$1
+  local cmd=$2
+  local chain
+  chain=$(IFS=' '; printf '%s' "${FUNCNAME[*]:1}")
+  stop_spinner
+  silently printf '[clore-install] install failed at line %s: %s (exit %s)\n' \
+    "$lineno" "$cmd" "$exit_code"
+  silently printf '[clore-install] call chain: %s\n' "$chain"
+  err "install failed (exit ${exit_code}) — see $LOG_FILE"
+  exit "$exit_code"
+}
 
-if [ "$(curl -fsSL -o /dev/null -w '%{http_code}' "$url_distro" || true)" = "200" ]; then
-  write_list "$url_distro"
-  echo "Added NVIDIA repo for $distribution"
-else
-  write_list "$url_generic"
-  echo "Distro path 404; added generic stable repo"
-fi
-
-apt update
-apt install -y nvidia-docker2
-
-
-
-apt remove nodejs -y
-if [ "$WORKARG" = "true" ]; then
-  if test -f "$AUTH_FILE"; then
-    echo ''
-  else
-    mkdir /opt/clore-hosting/ &>/dev/null
-    echo '{
-    "runtimes": {
-        "nvidia": {
-            "path": "/usr/bin/nvidia-container-runtime",
-            "runtimeArgs": []
-        }
-    }
-}' | sudo tee /etc/docker/daemon.json > /dev/null
-    systemctl restart docker.service
+dump_versions() {
+  local label=$1
+  local lines=("--- $label versions ---")
+  [[ -r "$0" ]] \
+    && lines+=("installer sha256: $(sha256sum "$0" | awk '{print $1}')")
+  lines+=("kernel: $(uname -srvm)")
+  command -v docker &>/dev/null \
+    && lines+=("docker: $(docker --version 2>/dev/null || echo unavailable)")
+  command -v nvidia-smi &>/dev/null \
+    && lines+=("nvidia driver: $(nvidia-smi --query-gpu=driver_version --format=csv,noheader -i 0 2>/dev/null || echo unavailable)")
+  [[ -x "$UV_BIN" ]] && lines+=("uv: $("$UV_BIN" --version 2>/dev/null || echo unavailable)")
+  [[ -x "$VENV_DIR/bin/python" ]] && lines+=("python: $("$VENV_DIR/bin/python" --version 2>/dev/null || echo unavailable)")
+  if [[ -d "$CLORE_DIR/hosting/.git" ]]; then
+    lines+=("hosting commit: $(git -C "$CLORE_DIR/hosting" rev-parse HEAD 2>/dev/null || echo unavailable)")
+    lines+=("hosting describe: $(git -C "$CLORE_DIR/hosting" describe --tags --always --dirty 2>/dev/null || echo unavailable)")
   fi
-elif [ -f "$AUTH_FILE" ] || [ "$REMOVED_AUTH" = true ]; then
-    read -p "You have already installed clore hosting software, do you want to upgrade to current version? (yes/no) " yn
-
-    case $yn in
-    	yes ) echo ok, we will proceed;;
-      y ) echo ok, we will proceed;;
-    	no ) echo exiting...;
-    		exit;;
-      n ) echo exiting...;
-    		exit;;
-    	* ) echo invalid response;
-    		exit 1;;
-    esac
-else
-  mkdir /opt/clore-hosting/ &>/dev/null
-  echo '{
-    "runtimes": {
-        "nvidia": {
-            "path": "/usr/bin/nvidia-container-runtime",
-            "runtimeArgs": []
-        }
-    }
-}' | sudo tee /etc/docker/daemon.json > /dev/null
-    systemctl restart docker.service
-fi
-mkdir /opt/clore-hosting/startup_scripts &>/dev/null
-mkdir /opt/clore-hosting/wireguard &>/dev/null
-mkdir /opt/clore-hosting/wireguard/configs &>/dev/null
-mkdir /opt/clore-hosting/client &>/dev/null
-
-folder_exists() {
-    if [ -d "$1" ]; then
-        return 0  # True
-    else
-        return 1  # False
-    fi
+  lines+=("--- end $label versions ---")
+  silently printf '[clore-install] %s\n' "${lines[@]}"
 }
 
-# Function to check if a file exists
-file_exists() {
-    if [ -f "$1" ]; then
-        return 0  # True
-    else
-        return 1  # False
-    fi
+fetch_apt_keyring() {
+  local key_url=$1 keyring_path=$2
+  install -m 0755 -d "$(dirname "$keyring_path")"
+  curl --retry 3 --retry-delay 2 --max-time 60 -fsSL "$key_url" \
+    | gpg --dearmor --yes -o "$keyring_path"
+  chmod a+r "$keyring_path"
 }
 
-if ! file_exists "$CLORE_HOSTING_DIRECTORY/.miniconda/bin/conda"; then
-    cd $CLORE_HOSTING_DIRECTORY
-    if file_exists "$CLORE_HOSTING_DIRECTORY/Miniconda3-latest-Linux-x86_64.sh"; then
-        rm Miniconda3-latest-Linux-x86_64.sh
+check_subnet_free() {
+  local subnet=$1 name=$2
+  local conflict net nsub
+  if command -v ip &>/dev/null; then
+    conflict=$(ip -o route show 2>/dev/null | awk -v s="$subnet" '$1 == s {print; exit}' || true)
+    if [[ -n "$conflict" ]]; then
+      die "subnet $subnet (needed for $name) already routed on this host: $conflict
+  Resolve the conflict or remove the existing route before re-running."
     fi
-    if curl -sSf https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh -o Miniconda3-latest-Linux-x86_64.sh; then
-        echo "Miniconda downloaded"
+  fi
+  if command -v docker &>/dev/null; then
+    while read -r net; do
+      [[ -z "$net" || "$net" == "$name" ]] && continue
+      nsub=$(docker network inspect "$net" \
+        --format '{{range .IPAM.Config}}{{.Subnet}} {{end}}' 2>/dev/null || true)
+      for s in $nsub; do
+        if [[ "$s" == "$subnet" ]]; then
+          die "subnet $subnet (needed for $name) already used by docker network: $net"
+        fi
+      done
+    done < <(docker network ls --format '{{.Name}}' 2>/dev/null || true)
+  fi
+}
+
+require_root() {
+  (( EUID == 0 )) || die "must be run as root"
+}
+
+require_arch() {
+  task_start "checking CPU architecture"
+  [[ "$(uname -m)" == x86_64 ]] || die "x86_64 is required (found $(uname -m))"
+  task_ok "architecture: x86_64"
+}
+
+require_ubuntu() {
+  task_start "checking Ubuntu version"
+  [[ -r /etc/os-release ]] || die "/etc/os-release not readable"
+  # shellcheck source=/dev/null
+  . /etc/os-release
+  local id="${ID:-}"
+  local id_like="${ID_LIKE:-}"
+  local is_ubuntu_like=0
+  [[ "$id" == ubuntu ]] && is_ubuntu_like=1
+  [[ "$id" == hiveos ]] && is_ubuntu_like=1
+  [[ " $id_like " == *" ubuntu "* ]] && is_ubuntu_like=1
+  (( is_ubuntu_like )) || die "Ubuntu or Ubuntu-derivative required (found ID=$id, ID_LIKE=$id_like)"
+  local major="${VERSION_ID%%.*}"
+  (( major >= MINIMUM_UBUNTU_MAJOR )) \
+    || die "Ubuntu $MINIMUM_UBUNTU_MAJOR.04+ required (found $VERSION_ID)"
+  task_ok "$PRETTY_NAME (${VERSION_CODENAME:-unknown codename})"
+}
+
+ensure_nvidia_gpu() {
+  task_start "checking NVIDIA GPU via lspci"
+  command -v lspci &>/dev/null \
+    || die "lspci not found; install pciutils (this should have happened in 'install base packages')"
+  lspci 2>/dev/null | grep -i nvidia >/dev/null \
+    || die "no NVIDIA GPU detected via lspci; this installer requires an NVIDIA GPU"
+  task_ok "NVIDIA GPU detected"
+}
+
+probe_network_host() {
+  local url=$1
+  local curl_rc=0
+  curl --connect-timeout 5 --max-time 10 -sS -o /dev/null -I "$url" \
+    >>"$LOG_FILE" 2>&1 || curl_rc=$?
+  case $curl_rc in
+    0)  printf 'ok' ;;
+    6)  printf 'dns' ;;
+    7)  printf 'connect' ;;
+    28) printf 'timeout' ;;
+    35|51|58|59|60|77|82|83|90|91) printf 'tls' ;;
+    *)  printf 'fail (curl %d)' "$curl_rc" ;;
+  esac
+}
+
+check_network() {
+  local entry label url host result
+  local failed_hosts=()
+  local failed_reasons=()
+  local failed_labels=()
+
+  for entry in "${NETWORK_PROBES[@]}"; do
+    label="${entry%%|*}"
+    url="${entry#*|}"
+    host="${url#*://}"
+    host="${host%%/*}"
+
+    task_start "checking $host ($label)"
+    result=$(probe_network_host "$url")
+    if [[ "$result" == "ok" ]]; then
+      task_ok "$host reachable"
     else
-        echo "Failed downloading miniconda"
-        exit 1
+      warn "$host unreachable: $result"
+      failed_hosts+=("$host")
+      failed_reasons+=("$result")
+      failed_labels+=("$label")
     fi
-    chmod +x Miniconda3-latest-Linux-x86_64.sh
-    bash Miniconda3-latest-Linux-x86_64.sh -b -p /opt/clore-hosting/.miniconda && rm Miniconda3-latest-Linux-x86_64.sh
-    if [ $? -ne 0 ]; then
-        echo "Failed installing miniconda"
-        exit 1
+  done
+
+  (( ${#failed_hosts[@]} == 0 )) && return 0
+
+  stop_spinner
+  warn ""
+  warn "${C_BOLD}network preflight failed — ${#failed_hosts[@]} of ${#NETWORK_PROBES[@]} required endpoints unreachable:${C_RESET}"
+  local i
+  for (( i=0; i<${#failed_hosts[@]}; i++ )); do
+    warn "  ✗ ${failed_hosts[i]} — ${failed_reasons[i]} (${failed_labels[i]})"
+  done
+  warn ""
+  warn "${C_BOLD}These hosts are commonly blocked or throttled in CN and some RU networks.${C_RESET}"
+  warn "Common workarounds:"
+  warn "  - Run the installer behind a VPN with stable egress to these hosts"
+  warn "  - Configure a Docker registry mirror in /etc/docker/daemon.json (for registry-1.docker.io)"
+  warn "  - Use a local apt mirror that proxies Docker / NVIDIA repos"
+  warn ""
+  warn "Per-probe curl output is in $LOG_FILE."
+  die "network preflight failed"
+}
+
+check_disk_space() {
+  task_start "checking free space at /opt"
+  local available_kb available_gb required_gb=30
+  available_kb=$(df --output=avail -k /opt 2>/dev/null | tail -n 1 | tr -d '[:space:]' || true)
+  if [[ -z "$available_kb" || ! "$available_kb" =~ ^[0-9]+$ ]]; then
+    task_ok "free space check skipped (df unavailable)"
+    return 0
+  fi
+  available_gb=$(( available_kb / 1024 / 1024 ))
+  task_ok "/opt has ${available_gb}GB free"
+  if (( available_gb < required_gb )); then
+    warn "low disk space at /opt: ${available_gb}GB available, ${required_gb}GB+ recommended"
+    warn "install may fail or run out of space pulling container images"
+  fi
+}
+
+print_secure_boot_mok_guide() {
+  command -v mokutil &>/dev/null || silently apt-get install -y mokutil || return 0
+  [[ "$(mokutil --sb-state 2>&1 || true)" == *"SecureBoot enabled"* ]] || return 0
+  local mok_der=/var/lib/shim-signed/mok/MOK.der
+  if [[ -f "$mok_der" ]] && silently mokutil --test-key "$mok_der"; then
+    return 0
+  fi
+  warn ""
+  warn "${C_BOLD}Secure Boot is enabled and the MOK is not yet enrolled — installing a DKMS-signed NVIDIA driver will prompt for a MOK password.${C_RESET}"
+  warn "  Pick ${C_BOLD}Yes${C_RESET}${C_YELLOW} to use Secure Boot, then enter any 8–16 char password (one-time use at next boot)."
+  warn ""
+  warn "${C_BOLD}After reboot, on the blue ${C_RESET}${C_YELLOW}\"Perform MOK management\" screen (appears once, ~10s before normal boot):${C_RESET}"
+  warn "  ${C_BOLD}1.${C_RESET}${C_YELLOW} Arrow-down to ${C_BOLD}Enroll MOK${C_RESET}${C_YELLOW} → Enter"
+  warn "  ${C_BOLD}2.${C_RESET}${C_YELLOW} ${C_BOLD}Continue${C_RESET}${C_YELLOW} → Enter   (you can skip 'View key 0')"
+  warn "  ${C_BOLD}3.${C_RESET}${C_YELLOW} ${C_BOLD}Yes${C_RESET}${C_YELLOW} → Enter   (confirm enrollment)"
+  warn "  ${C_BOLD}4.${C_RESET}${C_YELLOW} Type the MOK password (the screen shows nothing as you type) → Enter"
+  warn "  ${C_BOLD}5.${C_RESET}${C_YELLOW} ${C_BOLD}Reboot${C_RESET}${C_YELLOW} → Enter"
+  warn ""
+  warn "${C_BOLD}If you miss the blue screen${C_RESET}${C_YELLOW} (it boots straight to Linux), re-trigger it:"
+  warn "  ${C_BOLD}${C_MAGENTA}mokutil --import /var/lib/shim-signed/mok/MOK.der${C_RESET}${C_YELLOW} → set a new password → ${C_BOLD}${C_MAGENTA}reboot${C_RESET}"
+}
+
+find_recommended_driver_pkg() {
+  command -v ubuntu-drivers &>/dev/null || return 0
+  local line
+  while IFS= read -r line; do
+    if [[ "$line" =~ (nvidia-driver-[0-9]+(-open)?).*recommended ]]; then
+      printf '%s' "${BASH_REMATCH[1]}"
+      return 0
     fi
-fi
+  done < <(ubuntu-drivers devices 2>/dev/null)
+}
 
-if ! file_exists "$CLORE_HOSTING_DIRECTORY/.miniconda/bin/conda"; then
-    echo "Failed to locate miniconda"
-    exit 1
-else
-    if ! folder_exists "$CLORE_HOSTING_DIRECTORY/.miniconda-env"; then
-        /opt/clore-hosting/.miniconda/bin/conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/main
-        /opt/clore-hosting/.miniconda/bin/conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/r
+required_kernel_module_flavor() {
+  local log
+  log=$(dmesg 2>/dev/null) || return 1
+  if grep -q 'requires use of the NVIDIA open kernel modules' <<<"$log"; then
+    printf 'open'
+  elif grep -q 'requires use of the NVIDIA proprietary kernel modules' <<<"$log"; then
+    printf 'proprietary'
+  else
+    return 1
+  fi
+}
 
-        /opt/clore-hosting/.miniconda/bin/conda create -y -k --prefix /opt/clore-hosting/.miniconda-env python=3.12.1 -y
-        if [ $? -ne 0 ]; then
-            if folder_exists "$CLORE_HOSTING_DIRECTORY/.miniconda-env"; then
-                rm /opt/clore-hosting/.miniconda-env
-            fi
-            echo "Failed creating python environment"
-            exit 1
-        fi
+installed_nvidia_major() {
+  local v
+  if v=$(cat /sys/module/nvidia/version 2>/dev/null) && [[ -n "$v" ]]; then
+    printf '%s' "${v%%.*}"
+    return 0
+  fi
+  v=$(find_recommended_driver_pkg) && [[ -n "$v" ]] || return 1
+  v=${v#nvidia-driver-}
+  printf '%s' "${v%-open}"
+}
+
+ensure_nvidia_driver() {
+  if [[ -d /hive ]]; then
+    task_start "checking HiveOS-managed NVIDIA driver"
+    if ! { command -v nvidia-smi &>/dev/null && nvidia-smi >/dev/null 2>&1; }; then
+      stop_spinner
+      warn ""
+      warn "${C_BOLD}NVIDIA driver not working — nvidia-smi failed.${C_RESET}"
+      warn ""
+      warn "${C_BOLD}On HiveOS the driver is managed by HiveOS's own tool. We recommend:${C_RESET}"
+      warn "  Install / update: ${C_BOLD}${C_MAGENTA}nvidia-driver-update --ext --stable${C_RESET}${C_YELLOW}  (latest stable driver)"
+      warn "  List versions:    ${C_BOLD}${C_MAGENTA}nvidia-driver-update --ext --list${C_RESET}${C_YELLOW}  (pick a specific one)"
+      warn ""
+      warn "Then ${C_BOLD}${C_MAGENTA}reboot${C_RESET}${C_YELLOW} and re-run this installer."
+      die "nvidia-smi not working"
     fi
-fi
+    local hive_version
+    hive_version=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader -i 0 2>/dev/null || echo "unknown")
+    task_ok "HiveOS NVIDIA driver $hive_version (managed by HiveOS, not upgrading)"
+    return 0
+  fi
 
-cd $CLORE_HOSTING_DIRECTORY
+  task_start "checking NVIDIA driver"
+  if ! command -v nvidia-smi &>/dev/null; then
+    command -v ubuntu-drivers &>/dev/null || silently apt-get install -y ubuntu-drivers-common || true
+    local rec_pkg
+    rec_pkg=$(find_recommended_driver_pkg || true)
 
-if folder_exists "$CLORE_HOSTING_DIRECTORY/hosting"; then
-    rm -rf "$CLORE_HOSTING_DIRECTORY/hosting"
-fi
-git clone https://git.clore.ai/clore/hosting.git
-if [ $? -ne 0 ]; then
-    echo "cloning https://git.clore.ai/clore/hosting.git failed. Trying fallback repository..."
-    git clone https://gitlab.com/cloreai-public/hosting-sw hosting
-    if [ $? -ne 0 ]; then
-        echo "cloning https://gitlab.com/cloreai-public/hosting-sw failed. Exiting the script."
-        exit 1
+    stop_spinner
+    warn ""
+    warn "${C_BOLD}NVIDIA driver not detected — nvidia-smi is missing.${C_RESET}"
+    warn ""
+    if [[ -n "$rec_pkg" ]]; then
+      warn "${C_BOLD}Recommended driver for this host:${C_RESET}${C_YELLOW} ${C_BOLD}$rec_pkg${C_RESET}${C_YELLOW} (from ${C_BOLD}${C_MAGENTA}ubuntu-drivers devices${C_RESET}${C_YELLOW})"
+      warn "  Install: ${C_BOLD}${C_MAGENTA}apt install -y $rec_pkg${C_RESET}"
+      warn ""
+      warn "${C_BOLD}Or pick a different driver yourself:${C_RESET}"
+    else
+      warn "${C_BOLD}Pick a driver and install it:${C_RESET}"
     fi
-fi
+    warn "  List options: ${C_BOLD}${C_MAGENTA}ubuntu-drivers devices${C_RESET}"
+    warn "  Install:      ${C_BOLD}${C_MAGENTA}apt install -y nvidia-driver-<version>${C_RESET}"
 
-cd hosting
+    print_secure_boot_mok_guide
 
-source /opt/clore-hosting/.miniconda/etc/profile.d/conda.sh && conda activate /opt/clore-hosting/.miniconda-env && pip install -r requirements.txt
+    warn ""
+    warn "Then ${C_BOLD}${C_MAGENTA}reboot${C_RESET}${C_YELLOW} and re-run this installer."
+    die "nvidia-smi not found"
+  fi
 
-if [ $? -ne 0 ]; then
-    echo "Failed installing requirements"
-    exit 1
-fi
-
-if file_exists "/opt/clore-hosting/clore.sh"; then
-    rm /opt/clore-hosting/clore.sh
-fi
-
-tee -a /opt/clore-hosting/clore.sh > /dev/null <<EOT
-#!/bin/bash
-source /opt/clore-hosting/.miniconda/etc/profile.d/conda.sh && conda activate /opt/clore-hosting/.miniconda-env
-cd /opt/clore-hosting/hosting
-python3 hosting.py "\$@"
-EOT
-chmod +x /opt/clore-hosting/clore.sh
-if file_exists "/opt/clore-hosting/service.sh"; then
-    rm /opt/clore-hosting/service.sh
-fi
-tee -a /opt/clore-hosting/service.sh > /dev/null <<'EOT'
-#!/bin/bash
-source /opt/clore-hosting/.miniconda/etc/profile.d/conda.sh && conda activate /opt/clore-hosting/.miniconda-env
-CLIENT_DIR=/opt/clore-hosting/hosting
-cd $CLIENT_DIR
-counter=0
-
-while true
-do
-    if test -f "/opt/clore-hosting/client/auth"; then
-        # Run pip install on the first iteration and every 15th iteration thereafter
-        if [ $((counter % 15)) -eq 0 ]; then
-            echo "Installing dependencies..."
-            pip install -r requirements.txt
-        fi
-
-        # Run the hosting software
-        python3 hosting.py --service
+  local gpu_count driver_version
+  gpu_count=$(nvidia-smi --query-gpu=count --format=csv,noheader 2>/dev/null | head -1 || echo "0")
+  [[ "$gpu_count" =~ ^[0-9]+$ ]] || gpu_count=0
+  if (( gpu_count == 0 )); then
+    local needed major
+    if needed=$(required_kernel_module_flavor); then
+      major=$(installed_nvidia_major) || major="<N>"
+      if [[ "$needed" == open ]]; then
+        die "this GPU requires the OPEN NVIDIA kernel modules but a proprietary driver is loaded — reinstall the open flavor, then reboot:  ${C_BOLD}${C_MAGENTA}apt purge -y '^nvidia-.*' && apt install -y nvidia-driver-${major}-open && reboot${C_RESET}"
+      else
+        die "this GPU requires the PROPRIETARY NVIDIA kernel modules but an open driver is loaded — reinstall the proprietary flavor, then reboot:  ${C_BOLD}${C_MAGENTA}apt purge -y '^nvidia-.*' && apt install -y nvidia-driver-${major} && reboot${C_RESET}"
+      fi
     fi
-    counter=$((counter + 1))
+    print_secure_boot_mok_guide
+    die "nvidia-smi works but reports no GPUs; check ${C_BOLD}${C_MAGENTA}dmesg | grep -iE 'nvrm|nvidia'${C_RESET} and reseat / reboot the host"
+  fi
+
+  driver_version=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader -i 0 2>/dev/null | head -1 || echo "unknown")
+  task_ok "driver $driver_version active, $gpu_count GPU(s) visible"
+
+  warn_if_newer_driver_recommended "$driver_version"
+}
+
+warn_if_newer_driver_recommended() {
+  local current=$1 current_major=${1%%.*}
+  [[ "$current_major" =~ ^[0-9]+$ ]] || return 0
+
+  local rec_pkg
+  rec_pkg=$(find_recommended_driver_pkg || true)
+  [[ -n "$rec_pkg" ]] || return 0
+
+  local rec_major=${rec_pkg#nvidia-driver-}
+  rec_major=${rec_major%-open}
+  [[ "$rec_major" =~ ^[0-9]+$ ]] || return 0
+  (( rec_major > current_major )) || return 0
+
+  warn "NVIDIA driver $current installed; Ubuntu recommends $rec_pkg for this host."
+  warn "  Consider updating: ${C_BOLD}${C_MAGENTA}apt install -y $rec_pkg${C_RESET}${C_YELLOW} (reboot afterwards)"
+  print_secure_boot_mok_guide
+}
+
+validate_init_token() {
+  [[ -n "$INIT_TOKEN" ]] || return 0
+  task_start "validating init token"
+  [[ "$INIT_TOKEN" =~ $INIT_TOKEN_REGEX ]] \
+    || die "invalid init token (expected ${INIT_TOKEN_LENGTH} chars [A-Za-z0-9_-], got ${#INIT_TOKEN})"
+  task_ok "init token accepted"
+}
+
+install_base_packages() {
+  task_start "refreshing apt cache"
+  silently apt-get update -y
+  task_ok "apt cache refreshed"
+
+  task_start "installing base packages (ca-certificates, curl, gnupg, git, pciutils)"
+  silently apt-get install -y \
+    ca-certificates curl gnupg git pciutils
+  task_ok "base packages installed"
+}
+
+ensure_iptables_nat() {
+  local probe=clore_nat_probe
+  task_start "checking iptables can create the NAT table Docker needs"
+  iptables -t nat -X "$probe" 2>/dev/null || true
+  if iptables -t nat -N "$probe" 2>/dev/null; then
+    iptables -t nat -X "$probe" 2>/dev/null || true
+    task_ok "iptables NAT backend works — no change needed"
+    return 0
+  fi
+
+  command -v iptables-legacy >/dev/null 2>&1 \
+    || die "iptables cannot create an IPv4 NAT chain and iptables-legacy is missing — Docker bridge networking will not work; check kernel netfilter NAT support (NF_TABLES_IPV4 / IP_NF_NAT)"
+  iptables-legacy -t nat -X "$probe" 2>/dev/null || true
+  iptables-legacy -t nat -N "$probe" 2>/dev/null \
+    || die "iptables cannot create an IPv4 NAT chain on either nft or legacy backend — Docker bridge networking will not work; check kernel netfilter NAT support (NF_TABLES_IPV4 / IP_NF_NAT)"
+  iptables-legacy -t nat -X "$probe" 2>/dev/null || true
+
+  stop_spinner
+  warn ""
+  warn "This kernel's nftables backend cannot create the NAT table Docker needs (no ${C_BOLD}NF_TABLES_IPV4${C_RESET}${C_YELLOW} — common on HiveOS)."
+  warn "${C_BOLD}Switching the system-wide iptables backend to legacy.${C_RESET}${C_YELLOW} This is a host-wide change: any existing ${C_BOLD}nftables${C_RESET}${C_YELLOW} firewall rules will stop applying — review your firewall after install."
+  warn ""
+  update-alternatives --set iptables /usr/sbin/iptables-legacy >/dev/null \
+    || die "failed to switch iptables to the legacy backend"
+  update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy >/dev/null 2>&1 || true
+  task_ok "iptables backend switched to legacy (Docker NAT)"
+}
+
+install_docker() {
+  task_start "adding Docker apt repository"
+  silently fetch_apt_keyring "$DOCKER_REPO_BASE/gpg" "$DOCKER_KEYRING"
+
+  local arch codename
+  arch="$(dpkg --print-architecture)"
+  # shellcheck source=/dev/null
+  codename="$(. /etc/os-release; echo "${VERSION_CODENAME:-${UBUNTU_CODENAME:-}}")"
+  [[ -n "$codename" ]] || die "could not determine Ubuntu codename"
+
+  cat > "$DOCKER_LIST" <<EOF
+deb [arch=$arch signed-by=$DOCKER_KEYRING] $DOCKER_REPO_BASE $codename stable
+EOF
+  task_ok "Docker apt repository added ($arch, $codename)"
+
+  task_start "installing or upgrading Docker engine"
+  silently apt-get update -y
+  silently apt-get install -y \
+    docker-ce docker-ce-cli containerd.io
+
+  command -v docker &>/dev/null || die "Docker installation failed"
+  task_ok "$(docker --version)"
+}
+
+ensure_docker_bridge() {
+  if docker network inspect "$DOCKER_BRIDGE_NAME" &>/dev/null; then
+    local existing_subnets
+    existing_subnets=$(docker network inspect "$DOCKER_BRIDGE_NAME" \
+      --format '{{range .IPAM.Config}}{{.Subnet}} {{end}}' 2>/dev/null || true)
+    if [[ " $existing_subnets" == *" $DOCKER_BRIDGE_SUBNET "* ]]; then
+      task_ok "Docker bridge $DOCKER_BRIDGE_NAME already exists ($DOCKER_BRIDGE_SUBNET)"
+      return 0
+    fi
+    die "Docker bridge $DOCKER_BRIDGE_NAME exists with subnet '${existing_subnets% }' but $DOCKER_BRIDGE_SUBNET is required.
+  Remove it with ${C_BOLD}${C_MAGENTA}docker network rm $DOCKER_BRIDGE_NAME${C_RESET} (after stopping any containers using it) and re-run."
+  fi
+
+  task_start "verifying subnet $DOCKER_BRIDGE_SUBNET is free"
+  check_subnet_free "$DOCKER_BRIDGE_SUBNET" "$DOCKER_BRIDGE_NAME"
+  task_ok "subnet $DOCKER_BRIDGE_SUBNET available"
+
+  task_start "creating Docker bridge $DOCKER_BRIDGE_NAME"
+  docker network create \
+    --driver=bridge \
+    --subnet="$DOCKER_BRIDGE_SUBNET" \
+    --ip-range="$DOCKER_BRIDGE_SUBNET" \
+    --gateway="$DOCKER_BRIDGE_GATEWAY" \
+    "$DOCKER_BRIDGE_NAME" >/dev/null
+  task_ok "bridge $DOCKER_BRIDGE_NAME created ($DOCKER_BRIDGE_SUBNET)"
+}
+
+readonly PULL_IDLE_TIMEOUT=300
+
+docker_pull_idle() {
+  local img=$1 idle=$2
+  local pid last now rc tmp
+  tmp=$(mktemp)
+  TMP_FILES+=("$tmp")
+
+  docker pull "$img" >"$tmp" 2>&1 &
+  pid=$!
+
+  while kill -0 "$pid" 2>/dev/null; do
     sleep 5
+    last=$(stat -c %Y "$tmp" 2>/dev/null || echo 0)
+    now=$(date +%s)
+    if (( now - last >= idle )); then
+      kill -TERM "$pid" 2>/dev/null || true
+      sleep 2
+      kill -KILL "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      cat -- "$tmp" >>"$LOG_FILE" 2>/dev/null || true
+      return 124
+    fi
+  done
+
+  rc=0
+  wait "$pid" || rc=$?
+  cat -- "$tmp" >>"$LOG_FILE" 2>/dev/null || true
+  return "$rc"
+}
+
+prepull_images() {
+  local img rc reason
+  for img in "$JUPYTER_IMAGE" "$PROXY_IMAGE"; do
+    task_start "syncing $img"
+    rc=0
+    docker_pull_idle "$img" "$PULL_IDLE_TIMEOUT" || rc=$?
+    if (( rc == 0 )); then
+      task_ok "$img up to date"
+      continue
+    fi
+    if (( rc == 124 )); then
+      reason="docker pull stalled (no progress for ${PULL_IDLE_TIMEOUT}s)"
+    else
+      reason="docker pull failed (exit $rc)"
+    fi
+    silently printf '[clore-install] %s for %s\n' "$reason" "$img"
+    if silently docker image inspect "$img"; then
+      warn "$reason; keeping existing local image $img"
+    else
+      die "could not pull $img: $reason and no local copy present — see $LOG_FILE"
+    fi
+  done
+}
+
+install_nvidia_runtime() {
+  local distribution url_distro url_generic url
+  # shellcheck source=/dev/null
+  distribution="$(. /etc/os-release; echo "${ID}${VERSION_ID}")"
+  url_distro="$NVIDIA_REPO_BASE/$distribution/libnvidia-container.list"
+  url_generic="$NVIDIA_REPO_BASE/stable/deb/nvidia-container-toolkit.list"
+
+  task_start "adding NVIDIA container-toolkit apt repository"
+  silently fetch_apt_keyring "$NVIDIA_REPO_BASE/gpgkey" "$NVIDIA_KEYRING"
+
+  if [[ "$(curl --max-time 15 -fsL -o /dev/null -w '%{http_code}' "$url_distro" 2>/dev/null || true)" == "200" ]]; then
+    url="$url_distro"
+    silently printf '[clore-install] using NVIDIA repo for %s\n' "$distribution"
+  else
+    url="$url_generic"
+    silently printf '[clore-install] distro NVIDIA repo unavailable; falling back to generic stable\n'
+  fi
+
+  curl --retry 3 --retry-delay 2 --max-time 60 -fsSL "$url" \
+    | sed "s#deb https://#deb [signed-by=$NVIDIA_KEYRING] https://#g" \
+    > "$NVIDIA_LIST"
+  task_ok "NVIDIA apt repository added"
+
+  task_start "installing nvidia-container-toolkit"
+  silently apt-get update -y
+  silently apt-get install -y nvidia-container-toolkit
+  task_ok "nvidia-container-toolkit installed"
+}
+
+configure_docker_for_nvidia() {
+  task_start "registering NVIDIA runtime in /etc/docker/daemon.json"
+  silently nvidia-ctk runtime configure --runtime=docker
+  task_ok "NVIDIA runtime registered"
+
+  task_start "restarting docker.service"
+  systemctl restart docker.service
+  task_ok "docker.service restarted"
+
+  task_start "verifying NVIDIA runtime is registered with docker"
+  local runtimes
+  runtimes=$(docker info --format '{{json .Runtimes}}' 2>/dev/null || echo '')
+  [[ "$runtimes" == *'"nvidia"'* ]] \
+    || die "NVIDIA runtime missing from docker after restart; check /etc/docker/daemon.json"
+  task_ok "NVIDIA runtime active in docker"
+}
+
+ensure_layout() {
+  task_start "creating install directories under $CLORE_DIR"
+  install -d -m 0755 \
+    "$CLORE_DIR" \
+    "$CLORE_DIR/startup_scripts" \
+    "$CLORE_DIR/client"
+  install -d -m 0700 \
+    "$CLORE_DIR/wireguard" \
+    "$CLORE_DIR/wireguard/configs"
+  task_ok "install directories ready"
+}
+
+install_uv() {
+  local stamp="$UV_INSTALL_DIR/.uv-version"
+  local installed_version=""
+  [[ -f "$stamp" ]] && installed_version=$(<"$stamp")
+
+  if [[ -x "$UV_BIN" && "$installed_version" == "$UV_VERSION" ]]; then
+    task_ok "uv $UV_VERSION already installed at $UV_INSTALL_DIR"
+    return 0
+  fi
+
+  if [[ -e "$UV_INSTALL_DIR" ]]; then
+    task_start "uv version mismatch (installed: ${installed_version:-unknown}, wanted: $UV_VERSION); removing old install"
+    rm -rf -- "$UV_INSTALL_DIR"
+    task_ok "old uv removed"
+  fi
+
+  install -d -m 0755 "$UV_INSTALL_DIR"
+
+  local tarball="$CLORE_DIR/${UV_INSTALLER_URL##*/}"
+  rm -f -- "$tarball"
+  TMP_FILES+=("$tarball")
+
+  task_start "downloading uv $UV_VERSION tarball"
+  curl --retry 3 --retry-delay 2 --max-time 300 -fsSL \
+    "$UV_INSTALLER_URL" \
+    -o "$tarball" \
+    || die "failed to download uv tarball"
+  task_ok "uv tarball downloaded"
+
+  task_start "verifying tarball SHA-256"
+  local got
+  got=$(sha256sum "$tarball" | awk '{print $1}')
+  [[ "$got" == "$UV_INSTALLER_SHA256" ]] \
+    || die "uv tarball SHA256 mismatch (expected $UV_INSTALLER_SHA256, got $got)"
+  task_ok "SHA-256 matches expected digest"
+
+  task_start "extracting uv to $UV_INSTALL_DIR"
+  silently tar -xzf "$tarball" -C "$UV_INSTALL_DIR" --strip-components=1 \
+    --no-same-owner --no-same-permissions \
+    || die "uv tarball extraction failed"
+  [[ -x "$UV_BIN" ]] || die "uv extracted but $UV_BIN not executable"
+  printf '%s\n' "$UV_VERSION" > "$stamp"
+  task_ok "uv $UV_VERSION installed at $UV_BIN"
+}
+
+ensure_python_env() {
+  local env_python="$VENV_DIR/bin/python"
+
+  if [[ -x "$env_python" ]]; then
+    local env_version=""
+    env_version=$("$env_python" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || echo "")
+    if [[ "$env_version" == "$PYTHON_VERSION" ]]; then
+      task_ok "Python $PYTHON_VERSION venv already present at $VENV_DIR"
+      return 0
+    fi
+    task_start "Python venv version mismatch (found: ${env_version:-unknown}, wanted: $PYTHON_VERSION); removing"
+    rm -rf -- "$VENV_DIR"
+    task_ok "old venv removed"
+  fi
+
+  task_start "installing Python $PYTHON_VERSION via uv"
+  silently env UV_PYTHON_INSTALL_DIR="$UV_PYTHON_DIR" "$UV_BIN" python install "$PYTHON_VERSION" \
+    || die "uv python install $PYTHON_VERSION failed"
+  task_ok "Python $PYTHON_VERSION installed"
+
+  task_start "creating venv at $VENV_DIR"
+  silently env UV_PYTHON_INSTALL_DIR="$UV_PYTHON_DIR" "$UV_BIN" venv --python "$PYTHON_VERSION" "$VENV_DIR" \
+    || die "uv venv creation failed"
+  task_ok "Python $PYTHON_VERSION venv created at $VENV_DIR"
+}
+
+sync_hosting_repo() {
+  local dir="$CLORE_DIR/hosting"
+
+  if [[ -d "$dir/.git" ]]; then
+    task_start "updating hosting repo to $HOSTING_REF"
+    if silently git -C "$dir" remote set-url origin "$HOSTING_REPO" && \
+       silently git -C "$dir" fetch --depth 1 origin tag "$HOSTING_REF" && \
+       silently git -C "$dir" reset --hard "$HOSTING_REF" && \
+       [[ -f "$dir/uv.lock" ]]; then
+      task_ok "updated hosting repo to $HOSTING_REF"
+      return 0
+    fi
+    silently printf '[clore-install] update to %s failed or produced no uv.lock; re-cloning\n' "$HOSTING_REF"
+  fi
+  rm -rf -- "$dir"
+
+  task_start "cloning hosting repo at $HOSTING_REF"
+  if silently git clone --depth 1 --branch "$HOSTING_REF" "$HOSTING_REPO" "$dir"; then
+    if [[ -f "$dir/uv.lock" ]]; then
+      silently printf '[clore-install] cloned hosting repo from %s at %s\n' "$HOSTING_REPO" "$HOSTING_REF"
+      task_ok "cloned hosting repo at $HOSTING_REF"
+      return 0
+    fi
+    silently printf '[clore-install] clone of %s produced no uv.lock\n' "$HOSTING_REF"
+  fi
+  rm -rf -- "$dir"
+  die "could not obtain hosting repository at $HOSTING_REF from $HOSTING_REPO (clone failed or uv.lock missing)"
+}
+
+install_python_deps() {
+  task_start "syncing Python dependencies from uv.lock"
+  (
+    cd "$CLORE_DIR/hosting"
+    silently env UV_PYTHON_INSTALL_DIR="$UV_PYTHON_DIR" UV_PROJECT_ENVIRONMENT="$VENV_DIR" "$UV_BIN" sync --frozen --no-dev
+  ) || die "uv sync failed"
+  task_ok "Python dependencies synced"
+}
+
+write_clore_sh() {
+  local target="$CLORE_DIR/clore.sh"
+  task_start "writing $target"
+  cat > "$target" <<'EOT'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+shopt -s inherit_errexit
+IFS=$'\n\t'
+umask 0022
+
+cd /opt/clore-hosting/hosting || exit 1
+exec /opt/clore-hosting/.venv/bin/python -u hosting.py "$@"
+EOT
+  chmod +x "$target"
+  task_ok "$target written"
+}
+
+write_service_sh() {
+  local target="$CLORE_DIR/service.sh"
+  task_start "writing $target"
+  cat > "$target" <<'EOT'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+shopt -s inherit_errexit
+IFS=$'\n\t'
+umask 0022
+
+cd /opt/clore-hosting/hosting || exit 1
+
+while true; do
+  if [[ -f /opt/clore-hosting/client/auth ]]; then
+    /opt/clore-hosting/.venv/bin/python hosting.py --service || true
+  fi
+  sleep 5
 done
 EOT
+  chmod +x "$target"
+  task_ok "$target written"
+}
 
-if file_exists "/etc/systemd/system/clore-hosting.service"; then
-    rm /etc/systemd/system/clore-hosting.service
-fi
-tee -a /etc/systemd/system/clore-hosting.service > /dev/null <<EOT
+write_systemd_unit() {
+  task_start "writing $SYSTEMD_UNIT"
+  cat > "$SYSTEMD_UNIT" <<'EOT'
 [Unit]
-Description=CLORE.AI Hosting service
+Description=CLORE.AI hosting agent
+Wants=network-online.target docker.service
+After=network-online.target docker.service
 
 [Service]
 User=root
 ExecStart=/opt/clore-hosting/service.sh
 Restart=always
+RestartSec=10
+TimeoutStopSec=30
+KillMode=mixed
 
 [Install]
 WantedBy=multi-user.target
 EOT
+  silently systemctl daemon-reload
+  task_ok "$SYSTEMD_UNIT written and systemd reloaded"
+}
 
-chmod +x /opt/clore-hosting/service.sh
-systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
-systemctl enable clore-hosting.service
-systemctl enable docker.service
-systemctl enable docker.socket
+mask_sleep_targets() {
+  task_start "masking sleep/suspend/hibernate systemd targets"
+  silently systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
+  task_ok "sleep targets masked (host stays always-on)"
+}
 
-if [ -n "$INIT_TOKEN" ]; then
-  source /opt/clore-hosting/.miniconda/etc/profile.d/conda.sh && conda activate /opt/clore-hosting/.miniconda-env
-  cd /opt/clore-hosting/hosting
-  pip install -r requirements.txt
-  /opt/clore-hosting/clore.sh --init-token "$INIT_TOKEN"
-  systemctl restart clore-hosting.service
-elif test -f "$AUTH_FILE"; then
-  source /opt/clore-hosting/.miniconda/etc/profile.d/conda.sh && conda activate /opt/clore-hosting/.miniconda-env
-  cd /opt/clore-hosting/hosting
-  pip install -r requirements.txt
-  systemctl restart clore-hosting.service
-  echo "Your machine is updated to latest hosting software (v6.0.0)"
-else
-  source /opt/clore-hosting/.miniconda/etc/profile.d/conda.sh && conda activate /opt/clore-hosting/.miniconda-env
-  cd /opt/clore-hosting/hosting
-  pip install -r requirements.txt
-  echo "------INSTALATION COMPLETE------"
-  echo "For connection to clore ai use /opt/clore-hosting/clore.sh --init-token <token>"
-  echo "and then reboot"
-fi
+enable_services() {
+  task_start "enabling $SYSTEMD_SERVICE at boot and starting it"
+  silently systemctl enable --now "$SYSTEMD_SERVICE"
+  task_ok "$SYSTEMD_SERVICE enabled and running"
+
+  task_start "enabling docker.service and docker.socket at boot"
+  silently systemctl enable docker.service
+  silently systemctl enable docker.socket
+  task_ok "docker units enabled"
+}
+
+register_host() {
+  stop_spinner
+
+  local prev_auth=""
+  if [[ -f "$AUTH_FILE" ]]; then
+    prev_auth="${AUTH_FILE}.replaced.$$"
+    mv -f -- "$AUTH_FILE" "$prev_auth"
+  fi
+
+  if "$CLORE_DIR/clore.sh" --init-token "$INIT_TOKEN" >&3 2>&3; then
+    if [[ -n "$prev_auth" ]]; then
+      rm -f -- "$prev_auth"
+    fi
+  else
+    if [[ -n "$prev_auth" ]]; then
+      mv -f -- "$prev_auth" "$AUTH_FILE"
+      warn "kept existing registration (re-registration failed)"
+    fi
+    die "init-token registration failed"
+  fi
+}
+
+restart_after_upgrade() {
+  task_start "restarting $SYSTEMD_SERVICE after upgrade"
+  silently systemctl restart "$SYSTEMD_SERVICE"
+  task_ok "$SYSTEMD_SERVICE restarted"
+
+  printf '\n%sHosting agent updated to latest version.%s\n\n' "$C_GREEN" "$C_RESET"
+}
+
+announce_registration_pending() {
+  printf '\n%sInstallation complete.%s\n' "$C_GREEN" "$C_RESET"
+  printf 'The hosting agent is running and waiting for an init token.\n'
+  printf 'Generate one at %shttps://clore.ai/my-servers/%s (click "Add new server"), then run:\n\n' "$C_CYAN" "$C_RESET"
+  printf '  %s%s%s/clore.sh --init-token <token>%s\n\n' "$C_BOLD" "$C_MAGENTA" "$CLORE_DIR" "$C_RESET"
+  printf 'After that, the host will come online within a few seconds.\n\n'
+}
+
+finalize_install() {
+  if [[ -n "$INIT_TOKEN" ]]; then
+    register_host
+  elif [[ -f "$AUTH_FILE" ]]; then
+    restart_after_upgrade
+  else
+    announce_registration_pending
+  fi
+}
+
+phase_preflight() {
+  require_arch
+  require_ubuntu
+  check_network
+  check_disk_space
+  validate_init_token
+}
+
+phase_systemd() {
+  write_clore_sh
+  write_service_sh
+  write_systemd_unit
+}
+
+phase_enable() {
+  mask_sleep_targets
+  enable_services
+}
+
+write_atomic() {
+  local mode="$1" target="$2" tmp
+  tmp="$(mktemp "$(dirname -- "$target")/.clore-tmp.XXXXXX")"
+  cat > "$tmp"
+  chmod "$mode" "$tmp"
+  mv -f -- "$tmp" "$target"
+}
+
+resolve_channel() {
+  if [[ -z "$CHANNEL" && -r "$CHANNEL_FILE" ]]; then
+    CHANNEL="$(< "$CHANNEL_FILE")"
+    CHANNEL="${CHANNEL//[[:space:]]/}"
+  fi
+  [[ "$CHANNEL" =~ ^(main|dev)$ ]] || CHANNEL=main
+}
+
+write_channel_file() {
+  task_start "recording update channel"
+  write_atomic 0644 "$CHANNEL_FILE" <<EOF
+$CHANNEL
+EOF
+  task_ok "update channel '$CHANNEL'"
+}
+
+write_update_check_script() {
+  task_start "writing $UPDATE_CHECK_SCRIPT"
+  {
+    cat <<EOT
+#!/usr/bin/env bash
+RUNTIME_DIR=$RUNTIME_DIR
+INSTALLER_REPO=$INSTALLER_REPO
+CHANNEL_FILE=$CHANNEL_FILE
+INSTALLER_REV_FILE=$INSTALLER_REV_FILE
+UPDATE_LOG=$UPDATE_LOG
+UPDATE_LOCK=$UPDATE_LOCK_FILE
+INSTALL_LOCK=$LOCK_FILE
+EOT
+    cat <<'EOT'
+set -Eeuo pipefail
+shopt -s inherit_errexit
+IFS=$'\n\t'
+umask 0022
+
+log() {
+  printf '%s %s\n' "$(date -Is)" "$*" >> "$UPDATE_LOG"
+}
+
+setup_log() {
+  if [[ -f "$UPDATE_LOG" ]] && (( $(stat -c %s "$UPDATE_LOG" 2>/dev/null || echo 0) > 1048576 )); then
+    mv -f -- "$UPDATE_LOG" "${UPDATE_LOG}.prev"
+  fi
+  [[ -e "$UPDATE_LOG" ]] || install -m 0600 /dev/null "$UPDATE_LOG"
+}
+
+read_channel() {
+  local channel=""
+  if [[ -r "$CHANNEL_FILE" ]]; then
+    channel="$(< "$CHANNEL_FILE")"
+    channel="${channel//[[:space:]]/}"
+  fi
+  [[ "$channel" =~ ^(main|dev)$ ]] || channel=main
+  printf '%s' "$channel"
+}
+
+install_running() {
+  exec 8>"$INSTALL_LOCK"
+  if flock -n 8; then
+    exec 8>&-
+    return 1
+  fi
+  exec 8>&-
+  return 0
+}
+
+resolve_remote_sha() {
+  local channel="$1" line
+  line="$(git ls-remote "$INSTALLER_REPO" "refs/heads/$channel" 2>>"$UPDATE_LOG")" || return 1
+  printf '%s' "$line" | awk 'NR==1 {print $1}'
+}
+
+rental_container_running() {
+  local names
+  names="$(docker ps --format '{{.Names}}' 2>/dev/null || true)"
+  grep -Eq '^(clore-order|C\.)' <<<"$names"
+}
+
+apply_update() {
+  local channel="$1" sha="$2" tmp
+  tmp="$(mktemp)" || { log "mktemp failed; will retry next tick"; return 0; }
+  trap 'rm -f -- "$tmp"' RETURN
+  if ! curl --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 120 -fsSL \
+      "$INSTALLER_REPO/-/raw/$sha/install.sh" -o "$tmp"; then
+    log "download of installer $sha failed; will retry next tick"
+    return 0
+  fi
+  log "applying installer $sha on channel '$channel'"
+  if bash "$tmp" --channel "$channel" >>"$UPDATE_LOG" 2>&1; then
+    printf '%s\n' "$sha" > "$INSTALLER_REV_FILE"
+    log "update to $sha applied; revision stamp recorded"
+  else
+    log "installer run for $sha failed; no stamp written, will retry next tick"
+  fi
+}
+
+main() {
+  install -d -m 0700 "$RUNTIME_DIR"
+  setup_log
+  exec 9>"$UPDATE_LOCK"
+  flock -n 9 || exit 0
+
+  if install_running; then
+    log "manual install in progress; deferring this tick"
+    exit 0
+  fi
+
+  local channel sha current
+  channel="$(read_channel)"
+
+  if ! sha="$(resolve_remote_sha "$channel")" || [[ -z "$sha" ]]; then
+    log "could not resolve remote SHA for channel '$channel'; will retry next tick"
+    exit 0
+  fi
+
+  if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+    log "invalid remote sha '$sha' for channel '$channel'; will retry next tick"
+    exit 0
+  fi
+
+  current=""
+  [[ -r "$INSTALLER_REV_FILE" ]] && current="$(< "$INSTALLER_REV_FILE")"
+  if [[ "$sha" == "$current" ]]; then
+    exit 0
+  fi
+
+  log "channel '$channel' advanced: ${current:-none} -> $sha"
+
+  if rental_container_running; then
+    log "rental container active; busy, deferring update to next tick"
+    exit 0
+  fi
+
+  apply_update "$channel" "$sha"
+  exit 0
+}
+
+main "$@"
+EOT
+  } | write_atomic 0755 "$UPDATE_CHECK_SCRIPT"
+  task_ok "$UPDATE_CHECK_SCRIPT written"
+}
+
+write_update_service_unit() {
+  task_start "writing $UPDATE_SERVICE_UNIT"
+  write_atomic 0644 "$UPDATE_SERVICE_UNIT" <<EOF
+[Unit]
+Description=CLORE.AI hosting agent auto-update check
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$UPDATE_CHECK_SCRIPT
+EOF
+  task_ok "$UPDATE_SERVICE_UNIT written"
+}
+
+register_update_service() {
+  task_start "registering $UPDATE_SERVICE"
+  silently systemctl disable --now "$UPDATE_TIMER" || true
+  rm -f -- "$UPDATE_TIMER_UNIT"
+  silently systemctl daemon-reload
+  task_ok "$UPDATE_SERVICE registered (operator-triggered; no autonomous timer)"
+}
+
+phase_updater() {
+  write_channel_file
+  write_update_check_script
+  write_update_service_unit
+  register_update_service
+}
+
+main() {
+  parse_args "$@"
+  readonly INIT_TOKEN
+  resolve_channel
+  readonly CHANNEL
+
+  trap cleanup EXIT
+  trap 'on_error "$LINENO" "$BASH_COMMAND"' ERR
+  require_root
+  acquire_lock
+  setup_logging
+  dump_versions "start"
+
+  local entry desc fn
+  for entry in "${INSTALL_PHASES[@]}"; do
+    desc="${entry%%:*}"
+    fn="${entry#*:}"
+    step "$desc"
+    "$fn"
+  done
+  stop_spinner
+  trap - ERR
+  dump_versions "end" || true
+}
+
+main "$@"
