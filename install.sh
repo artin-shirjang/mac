@@ -1039,17 +1039,16 @@ register_host() {
     if [[ -n "$prev_auth" ]]; then
       mv -f -- "$prev_auth" "$AUTH_FILE"
       warn "kept existing registration (re-registration failed)"
+    else
+      die "init-token registration failed"
     fi
-    die "init-token registration failed"
   fi
 }
 
-restart_after_upgrade() {
-  task_start "restarting $SYSTEMD_SERVICE after upgrade"
+restart_service() {
+  task_start "restarting $SYSTEMD_SERVICE"
   silently systemctl restart "$SYSTEMD_SERVICE"
   task_ok "$SYSTEMD_SERVICE restarted"
-
-  printf '\n%sHosting agent updated to latest version.%s\n\n' "$C_GREEN" "$C_RESET"
 }
 
 announce_registration_pending() {
@@ -1063,8 +1062,10 @@ announce_registration_pending() {
 finalize_install() {
   if [[ -n "$INIT_TOKEN" ]]; then
     register_host
-  elif [[ -f "$AUTH_FILE" ]]; then
-    restart_after_upgrade
+  fi
+  restart_service
+  if [[ -f "$AUTH_FILE" ]]; then
+    printf '\n%sHosting agent is running the latest version.%s\n\n' "$C_GREEN" "$C_RESET"
   else
     announce_registration_pending
   fi
