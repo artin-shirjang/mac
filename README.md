@@ -28,12 +28,12 @@ and register in one shot:
 bash <(curl -s https://gitlab.com/cloreai-public/hosting-agent-installer/-/raw/main/install.sh) --init-token <token>
 ```
 
-Both commands install from the stable **`main`** channel. To run the beta
-channel instead, install from `dev` and pass `--channel dev` (see
+Both commands track the **`stable`** update channel. To run the beta channel
+instead, install from the `dev` branch and pass `--channel beta` (see
 [Update channels](#update-channels)):
 
 ```bash
-bash <(curl -s https://gitlab.com/cloreai-public/hosting-agent-installer/-/raw/dev/install.sh) --channel dev
+bash <(curl -s https://gitlab.com/cloreai-public/hosting-agent-installer/-/raw/dev/install.sh) --channel beta
 ```
 
 See [Ways to run the installer](#ways-to-run-the-installer) for re-runs, the
@@ -110,9 +110,9 @@ Everything else is global and shared with the rest of the system.
 | Writes the systemd unit                           | `/etc/systemd/system/clore-hosting.service`                                                    |
 | Masks sleep / suspend / hibernate targets         | `sleep.target`, `suspend.target`, `hibernate.target`, `hybrid-sleep.target`                    |
 | Writes the auto-update check script                | `/opt/clore-hosting/check-update.sh`                                                           |
-| Writes the auto-update oneshot service (operator-triggered; no timer) | `/etc/systemd/system/clore-update.service`                              |
-| Records the update channel                         | `/opt/clore-hosting/.channel` (`main` or `dev`)                                                |
-| Records the applied installer revision             | `/opt/clore-hosting/.installer-rev` (written by the auto-updater after a successful update)     |
+| Writes + enables the auto-update service and timer (3 min after boot, then every 30 min) | `/etc/systemd/system/clore-update.service`, `/etc/systemd/system/clore-update.timer` |
+| Records the update channel                         | `/opt/clore-hosting/.channel` (`stable` or `beta`)                                             |
+| Records the installed versions                     | `/opt/clore-hosting/.agent-version`, `/opt/clore-hosting/.installer-version` (written after every successful install/update) |
 | Writes the auto-update log                         | `/var/log/clore-update.log`                                                                    |
 | Writes the install log (mode 0600, rotated)       | `/var/log/clore-install.log` (previous run rotated to `clore-install.log.prev`)                |
 
@@ -125,8 +125,8 @@ On re-runs the installer also:
 - Upgrades Docker, the NVIDIA container toolkit, and base apt packages.
 - Re-pulls the baseline container images (a pull that stalls with no progress
   for 5 minutes is abandoned; an already-present local copy is kept).
-- Refreshes the hosting agent (`git fetch` + `git reset --hard` to the release
-  tag `HOSTING_REF` pinned in this script).
+- Refreshes the hosting agent (`git fetch` + `git reset --hard` to the agent
+  tag published in the channel manifest).
 - Reinstalls uv and the Python venv at `/opt/clore-hosting/.venv` if their
   pinned versions changed.
 - Restarts `clore-hosting.service` if a registration is already on disk.
@@ -136,8 +136,51 @@ On re-runs the installer also:
 `--channel` selects which release channel the host tracks, and is written to
 `/opt/clore-hosting/.channel`:
 
-- **`main`** (default) — the stable channel. A plain install uses this.
-- **`dev`** — the beta channel, a few releases ahead of `main`.
+- **`stable`** (default) — the stable channel. A plain install uses this.
+- **`beta`** — the beta channel, a few releases ahead of `stable`.
+
+The legacy channel names `main` and `dev` are still accepted (both as
+`--channel` values and in an existing `.channel` file) and are normalized to
+`stable` and `beta`.
+
+Each channel is described by a manifest — a small JSON document served by the
+CLORE.AI platform at `https://api.clore.ai/channels/<channel>` — pinning the
+agent and installer release tags. Tags are single monotonic integers per
+release (`v<int>`: agent `v23`, `v24`, …; installer `v4`, `v5`, …), with each
+channel simply pointing at one of them (`beta` is usually ahead of `stable`):
+
+```json
+{"agent": "v24", "installer": "v4"}
+```
+
+Cutting a release is a platform-side act: the channel's manifest is updated to
+point at the new tags, and the fleet converges on the next update ticks. The
+installer itself is still downloaded from this repo at the pinned installer
+tag, and the agent from its repo at the pinned agent tag.
+
+Release checklist: when tagging a new installer release, bump the
+`INSTALLER_VERSION` constant in `install.sh` to the tag being cut (e.g. `v5`
+when cutting the release after `v4`). The auto-updater stamps
+`.installer-version` with the manifest tag it just applied (authoritative), so
+the constant is informational — but a stale constant misreports the version on
+manual installs.
+
+A systemd timer (`clore-update.timer` — first check 3 minutes after boot, then
+every 30 minutes with up to 15 minutes of random jitter) runs
+`check-update.sh`, which compares the channel manifest against the version
+stamps in `/opt/clore-hosting/.agent-version` and
+`/opt/clore-hosting/.installer-version`:
+
+- **Installer out of date** — downloads `install.sh` at the manifest's
+  installer tag and re-runs the full installer (`--updater` mode), which
+  stamps both versions on success.
+- **Agent out of date** — updates only the agent checkout to the manifest's
+  agent tag, re-syncs its Python dependencies, restarts the service, and
+  stamps the agent version.
+
+Updates never interrupt a paying rental: any check that finds a rental
+container running defers the update — including the final service restart —
+to a later tick.
 
 The channel is written only when you pass `--channel` explicitly, or on a first
 install when no channel file exists yet. Re-running the installer without the
@@ -145,7 +188,7 @@ flag never changes an existing channel, so a beta box stays on beta. To put a
 box on the beta channel, install from the `dev` one-liner and pass the flag:
 
 ```bash
-bash <(curl -s https://gitlab.com/cloreai-public/hosting-agent-installer/-/raw/dev/install.sh) --channel dev
+bash <(curl -s https://gitlab.com/cloreai-public/hosting-agent-installer/-/raw/dev/install.sh) --channel beta
 ```
 
 ## Ways to run the installer
@@ -156,6 +199,19 @@ switch to root first:
 ```bash
 sudo -i
 ```
+
+### Options
+
+Also available via `install.sh --help`:
+
+| Option | Description |
+|--------|-------------|
+| `--init-token <token>` | Register the host using the given 48-char token (from the [dashboard](https://clore.ai/my-servers)). Omit to register later via `clore.sh --init-token`. |
+| `--channel <stable\|beta>` | Auto-update channel to track (default: `stable`). Legacy values `main`/`dev` are accepted as aliases. See [Update channels](#update-channels). |
+| `--updater` | Internal — passed by the auto-updater. If a rental container is active at restart time, the service restart and version stamps are skipped and the installer exits with code `42` (see [Exit codes](#exit-codes-for-automation-wrappers)). |
+| `-h, --help` | Show usage and exit. |
+
+Logs are written to `/var/log/clore-install.log` on every run.
 
 ### Install and register in one shot
 
@@ -226,6 +282,7 @@ fleet-management scripts), treat the exit codes as follows:
 |------|-------------------------------------------------------------------------------------------|
 | `0`  | Success — installer completed (and registered the host if a token was supplied).          |
 | `1`  | Failure — see `/var/log/clore-install.log` for the failing step.                          |
+| `42` | Restart deferred — only from `--updater` runs: a rental container was active at restart time, so the service restart and version stamps were skipped; the auto-updater retries next tick. |
 
 The previous run's log is preserved at `/var/log/clore-install.log.prev` so a
 post-reboot re-run can still see what the pre-reboot run did.
@@ -266,12 +323,13 @@ systemctl disable --now clore-hosting.service
 rm /etc/systemd/system/clore-hosting.service
 systemctl daemon-reload
 
-# 2. Remove the auto-updater oneshot service
-rm -f /etc/systemd/system/clore-update.service
+# 2. Remove the auto-updater timer and service
+systemctl disable --now clore-update.timer
+rm -f /etc/systemd/system/clore-update.timer /etc/systemd/system/clore-update.service
 systemctl daemon-reload
 
 # 3. Remove the install directory (hosting agent, uv, venv, auth, scripts,
-#    check-update.sh, .channel, .installer-rev)
+#    check-update.sh, .channel, .agent-version, .installer-version)
 rm -rf /opt/clore-hosting
 
 # 4. Remove the Docker network and the pre-pulled images

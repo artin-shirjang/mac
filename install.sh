@@ -3,6 +3,9 @@
 # Exit codes (for automation wrappers — Ansible, cloud-init, CI):
 #   0  success
 #   1  failure
+#   42 restart deferred — only from --updater runs: a rental container was
+#      active at restart time, so the service restart and version stamps were
+#      skipped; the auto-updater retries next tick
 
 set -Eeuo pipefail
 shopt -s inherit_errexit
@@ -26,7 +29,6 @@ readonly DOCKER_BRIDGE_SUBNET=172.18.0.0/16
 readonly DOCKER_BRIDGE_GATEWAY=172.18.0.1
 
 readonly HOSTING_REPO=https://gitlab.com/cloreai-public/hosting-agent
-readonly HOSTING_REF=v23.0-beta.1
 
 readonly MINIMUM_UBUNTU_MAJOR=22
 readonly INIT_TOKEN_LENGTH=48
@@ -45,6 +47,7 @@ readonly NVIDIA_REPO_BASE=https://nvidia.github.io/libnvidia-container
 
 readonly DOCKER_KEYRING=/etc/apt/keyrings/docker.gpg
 readonly DOCKER_LIST=/etc/apt/sources.list.d/docker.list
+readonly DOCKER_DAEMON_JSON=/etc/docker/daemon.json
 
 readonly NVIDIA_KEYRING=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
 readonly NVIDIA_LIST=/etc/apt/sources.list.d/nvidia-container-toolkit.list
@@ -52,9 +55,13 @@ readonly NVIDIA_LIST=/etc/apt/sources.list.d/nvidia-container-toolkit.list
 readonly SYSTEMD_SERVICE=clore-hosting.service
 readonly SYSTEMD_UNIT="/etc/systemd/system/$SYSTEMD_SERVICE"
 
+readonly INSTALLER_VERSION=v4
 readonly INSTALLER_REPO=https://gitlab.com/cloreai-public/hosting-agent-installer
+readonly CHANNELS_BASE_URL=https://api.clore.ai/channels
 readonly CHANNEL_FILE="$CLORE_DIR/.channel"
-readonly INSTALLER_REV_FILE="$CLORE_DIR/.installer-rev"
+readonly AGENT_VERSION_FILE="$CLORE_DIR/.agent-version"
+readonly INSTALLER_VERSION_FILE="$CLORE_DIR/.installer-version"
+readonly TAG_REGEX='^v[0-9]+$'
 readonly UPDATE_CHECK_SCRIPT="$CLORE_DIR/check-update.sh"
 readonly UPDATE_LOG=/var/log/clore-update.log
 readonly UPDATE_LOCK_FILE="$RUNTIME_DIR/update.lock"
@@ -97,6 +104,8 @@ fi
 
 INIT_TOKEN=""
 CHANNEL=""
+UPDATER_MODE=0
+AGENT_TAG=""
 TMP_FILES=()
 LOCK_FD=
 
@@ -106,6 +115,7 @@ SPINNER_FD=
 
 INSTALL_PHASES=(
   "Running preflight checks:phase_preflight"
+  "Resolving channel manifest:fetch_channel_manifest"
   "Installing base packages:install_base_packages"
   "Checking NVIDIA GPU:ensure_nvidia_gpu"
   "Checking NVIDIA driver:ensure_nvidia_driver"
@@ -228,7 +238,13 @@ Installs and configures the CLORE.AI hosting agent.
 
 Options:
   --init-token <token>        Register the host using the given 48-char token.
-  --channel <main|dev>        Auto-update channel to track (default: main).
+  --channel <stable|beta>     Auto-update channel to track (default: stable).
+                              Legacy values main/dev are accepted as aliases
+                              for stable/beta.
+  --updater                   Internal flag used by the auto-updater: if a
+                              rental container is active at restart time, the
+                              service restart and version stamps are skipped
+                              and the installer exits with code 42.
   -h, --help                  Show this help and exit.
 
 Logs are written to /var/log/clore-install.log on every run.
@@ -259,11 +275,12 @@ parse_args() {
         shift 2 ;;
       --channel)
         [[ -n "${2:-}" ]] || die "--channel requires a value"
-        case "$2" in
-          main|dev) CHANNEL="$2" ;;
-          *) die "invalid --channel '$2' (expected main or dev)" ;;
-        esac
+        CHANNEL="$(normalize_channel "$2")" \
+          || die "invalid --channel '$2' (expected stable or beta)"
         shift 2 ;;
+      --updater)
+        UPDATER_MODE=1
+        shift ;;
       -h|--help)
         usage; exit 0 ;;
       *)
@@ -328,6 +345,10 @@ dump_versions() {
     lines+=("hosting commit: $(git -C "$CLORE_DIR/hosting" rev-parse HEAD 2>/dev/null || echo unavailable)")
     lines+=("hosting describe: $(git -C "$CLORE_DIR/hosting" describe --tags --always --dirty 2>/dev/null || echo unavailable)")
   fi
+  [[ -r "$AGENT_VERSION_FILE" ]] \
+    && lines+=("agent version stamp: $(< "$AGENT_VERSION_FILE")")
+  [[ -r "$INSTALLER_VERSION_FILE" ]] \
+    && lines+=("installer version stamp: $(< "$INSTALLER_VERSION_FILE")")
   lines+=("--- end $label versions ---")
   silently printf '[clore-install] %s\n' "${lines[@]}"
 }
@@ -805,8 +826,22 @@ install_nvidia_runtime() {
 }
 
 configure_docker_for_nvidia() {
-  task_start "registering NVIDIA runtime in /etc/docker/daemon.json"
-  silently nvidia-ctk runtime configure --runtime=docker
+  task_start "registering NVIDIA runtime in $DOCKER_DAEMON_JSON"
+  local desired runtimes
+  desired="$(mktemp)"
+  TMP_FILES+=("$desired")
+  [[ -f "$DOCKER_DAEMON_JSON" ]] && cat "$DOCKER_DAEMON_JSON" > "$desired"
+  silently nvidia-ctk runtime configure --runtime=docker --config "$desired"
+
+  runtimes=$(docker info --format '{{json .Runtimes}}' 2>/dev/null || echo '')
+  if [[ -f "$DOCKER_DAEMON_JSON" ]] \
+      && cmp -s "$desired" "$DOCKER_DAEMON_JSON" \
+      && [[ "$runtimes" == *'"nvidia"'* ]]; then
+    task_ok "docker already configured for NVIDIA (no restart)"
+    return 0
+  fi
+
+  write_atomic 0644 "$DOCKER_DAEMON_JSON" < "$desired"
   task_ok "NVIDIA runtime registered"
 
   task_start "restarting docker.service"
@@ -814,10 +849,9 @@ configure_docker_for_nvidia() {
   task_ok "docker.service restarted"
 
   task_start "verifying NVIDIA runtime is registered with docker"
-  local runtimes
   runtimes=$(docker info --format '{{json .Runtimes}}' 2>/dev/null || echo '')
   [[ "$runtimes" == *'"nvidia"'* ]] \
-    || die "NVIDIA runtime missing from docker after restart; check /etc/docker/daemon.json"
+    || die "NVIDIA runtime missing from docker after restart; check $DOCKER_DAEMON_JSON"
   task_ok "NVIDIA runtime active in docker"
 }
 
@@ -904,33 +938,56 @@ ensure_python_env() {
   task_ok "Python $PYTHON_VERSION venv created at $VENV_DIR"
 }
 
+manifest_field() {
+  local key=$1
+  tr -d '[:space:]' | sed -n "s/.*\"${key}\":\"\([^\"]*\)\".*/\1/p"
+}
+
+fetch_channel_manifest() {
+  local url="$CHANNELS_BASE_URL/${CHANNEL}"
+  local body installer_tag
+
+  task_start "fetching channel manifest for '$CHANNEL'"
+  body="$(curl --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 60 -fsSL \
+    "$url" 2>>"$LOG_FILE")" \
+    || die "could not fetch channel manifest $url — check outbound HTTPS to api.clore.ai (details in $LOG_FILE)"
+
+  AGENT_TAG="$(manifest_field agent <<<"$body")"
+  installer_tag="$(manifest_field installer <<<"$body")"
+  [[ "$AGENT_TAG" =~ $TAG_REGEX ]] \
+    || die "channel manifest $url is invalid: missing or malformed 'agent' tag"
+  [[ "$installer_tag" =~ $TAG_REGEX ]] \
+    || die "channel manifest $url is invalid: missing or malformed 'installer' tag"
+  task_ok "channel '$CHANNEL': agent $AGENT_TAG, installer $installer_tag"
+}
+
 sync_hosting_repo() {
   local dir="$CLORE_DIR/hosting"
 
   if [[ -d "$dir/.git" ]]; then
-    task_start "updating hosting repo to $HOSTING_REF"
+    task_start "updating hosting repo to $AGENT_TAG"
     if silently git -C "$dir" remote set-url origin "$HOSTING_REPO" && \
-       silently git -C "$dir" fetch --depth 1 origin tag "$HOSTING_REF" && \
-       silently git -C "$dir" reset --hard "$HOSTING_REF" && \
+       silently git -C "$dir" fetch --depth 1 origin tag "$AGENT_TAG" && \
+       silently git -C "$dir" reset --hard "$AGENT_TAG" && \
        [[ -f "$dir/uv.lock" ]]; then
-      task_ok "updated hosting repo to $HOSTING_REF"
+      task_ok "updated hosting repo to $AGENT_TAG"
       return 0
     fi
-    silently printf '[clore-install] update to %s failed or produced no uv.lock; re-cloning\n' "$HOSTING_REF"
+    silently printf '[clore-install] update to %s failed or produced no uv.lock; re-cloning\n' "$AGENT_TAG"
   fi
   rm -rf -- "$dir"
 
-  task_start "cloning hosting repo at $HOSTING_REF"
-  if silently git clone --depth 1 --branch "$HOSTING_REF" "$HOSTING_REPO" "$dir"; then
+  task_start "cloning hosting repo at $AGENT_TAG"
+  if silently git clone --depth 1 --branch "$AGENT_TAG" "$HOSTING_REPO" "$dir"; then
     if [[ -f "$dir/uv.lock" ]]; then
-      silently printf '[clore-install] cloned hosting repo from %s at %s\n' "$HOSTING_REPO" "$HOSTING_REF"
-      task_ok "cloned hosting repo at $HOSTING_REF"
+      silently printf '[clore-install] cloned hosting repo from %s at %s\n' "$HOSTING_REPO" "$AGENT_TAG"
+      task_ok "cloned hosting repo at $AGENT_TAG"
       return 0
     fi
-    silently printf '[clore-install] clone of %s produced no uv.lock\n' "$HOSTING_REF"
+    silently printf '[clore-install] clone of %s produced no uv.lock\n' "$AGENT_TAG"
   fi
   rm -rf -- "$dir"
-  die "could not obtain hosting repository at $HOSTING_REF from $HOSTING_REPO (clone failed or uv.lock missing)"
+  die "could not obtain hosting repository at $AGENT_TAG from $HOSTING_REPO (clone failed or uv.lock missing)"
 }
 
 install_python_deps() {
@@ -1045,10 +1102,32 @@ register_host() {
   fi
 }
 
+rental_container_running() {
+  local names
+  names="$(docker ps --format '{{.Names}}' 2>/dev/null || true)"
+  grep -Eq '^(clore-order|C\.)' <<<"$names"
+}
+
 restart_service() {
+  if (( UPDATER_MODE )) && rental_container_running; then
+    stop_spinner
+    warn "rental container active; keeping the current agent running (updater retries next tick)"
+    exit 42
+  fi
   task_start "restarting $SYSTEMD_SERVICE"
   silently systemctl restart "$SYSTEMD_SERVICE"
   task_ok "$SYSTEMD_SERVICE restarted"
+}
+
+write_version_stamps() {
+  task_start "recording installed versions"
+  write_atomic 0644 "$AGENT_VERSION_FILE" <<EOF
+$AGENT_TAG
+EOF
+  write_atomic 0644 "$INSTALLER_VERSION_FILE" <<EOF
+$INSTALLER_VERSION
+EOF
+  task_ok "agent $AGENT_TAG / installer $INSTALLER_VERSION recorded"
 }
 
 announce_registration_pending() {
@@ -1064,6 +1143,7 @@ finalize_install() {
     register_host
   fi
   restart_service
+  write_version_stamps
   if [[ -f "$AUTH_FILE" ]]; then
     printf '\n%sHosting agent is running the latest version.%s\n\n' "$C_GREEN" "$C_RESET"
   else
@@ -1098,12 +1178,21 @@ write_atomic() {
   mv -f -- "$tmp" "$target"
 }
 
+normalize_channel() {
+  case "$1" in
+    stable|main) printf 'stable' ;;
+    beta|dev)    printf 'beta' ;;
+    *) return 1 ;;
+  esac
+}
+
 resolve_channel() {
-  if [[ -z "$CHANNEL" && -r "$CHANNEL_FILE" ]]; then
-    CHANNEL="$(< "$CHANNEL_FILE")"
-    CHANNEL="${CHANNEL//[[:space:]]/}"
+  local raw="$CHANNEL"
+  if [[ -z "$raw" && -r "$CHANNEL_FILE" ]]; then
+    raw="$(< "$CHANNEL_FILE")"
+    raw="${raw//[[:space:]]/}"
   fi
-  [[ "$CHANNEL" =~ ^(main|dev)$ ]] || CHANNEL=main
+  CHANNEL="$(normalize_channel "$raw")" || CHANNEL=stable
 }
 
 write_channel_file() {
@@ -1121,13 +1210,23 @@ write_update_check_script() {
 #!/usr/bin/env bash
 RUNTIME_DIR=$RUNTIME_DIR
 INSTALLER_REPO=$INSTALLER_REPO
+CHANNELS_BASE_URL=$CHANNELS_BASE_URL
+HOSTING_REPO=$HOSTING_REPO
+HOSTING_DIR=$CLORE_DIR/hosting
 CHANNEL_FILE=$CHANNEL_FILE
-INSTALLER_REV_FILE=$INSTALLER_REV_FILE
+AGENT_VERSION_FILE=$AGENT_VERSION_FILE
+INSTALLER_VERSION_FILE=$INSTALLER_VERSION_FILE
+UV_BIN=$UV_BIN
+UV_PYTHON_DIR=$UV_PYTHON_DIR
+VENV_DIR=$VENV_DIR
+SYSTEMD_SERVICE=$SYSTEMD_SERVICE
 UPDATE_LOG=$UPDATE_LOG
 UPDATE_LOCK=$UPDATE_LOCK_FILE
 INSTALL_LOCK=$LOCK_FILE
 EOT
     cat <<'EOT'
+TAG_REGEX='^v[0-9]+$'
+
 set -Eeuo pipefail
 shopt -s inherit_errexit
 IFS=$'\n\t'
@@ -1150,8 +1249,27 @@ read_channel() {
     channel="$(< "$CHANNEL_FILE")"
     channel="${channel//[[:space:]]/}"
   fi
-  [[ "$channel" =~ ^(main|dev)$ ]] || channel=main
-  printf '%s' "$channel"
+  case "$channel" in
+    stable|main) printf 'stable' ;;
+    beta|dev)    printf 'beta' ;;
+    *)           printf 'stable' ;;
+  esac
+}
+
+read_stamp() {
+  local file=$1 value=""
+  if [[ -r "$file" ]]; then
+    value="$(< "$file")"
+  fi
+  printf '%s' "${value//[[:space:]]/}"
+}
+
+write_stamp() {
+  local target=$1 value=$2 tmp
+  tmp="$(mktemp "$(dirname -- "$target")/.clore-tmp.XXXXXX")"
+  printf '%s\n' "$value" > "$tmp"
+  chmod 0644 "$tmp"
+  mv -f -- "$tmp" "$target"
 }
 
 install_running() {
@@ -1164,34 +1282,93 @@ install_running() {
   return 0
 }
 
-resolve_remote_sha() {
-  local channel="$1" line
-  line="$(git ls-remote "$INSTALLER_REPO" "refs/heads/$channel" 2>>"$UPDATE_LOG")" || return 1
-  printf '%s' "$line" | awk 'NR==1 {print $1}'
-}
-
 rental_container_running() {
   local names
   names="$(docker ps --format '{{.Names}}' 2>/dev/null || true)"
   grep -Eq '^(clore-order|C\.)' <<<"$names"
 }
 
-apply_update() {
-  local channel="$1" sha="$2" tmp
+manifest_field() {
+  local key=$1
+  tr -d '[:space:]' | sed -n "s/.*\"${key}\":\"\([^\"]*\)\".*/\1/p"
+}
+
+fetch_manifest() {
+  local channel=$1
+  curl --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 60 -fsSL \
+    "$CHANNELS_BASE_URL/${channel}" 2>>"$UPDATE_LOG"
+}
+
+update_installer() {
+  local channel=$1 tag=$2 current=$3 tmp rc
+  if rental_container_running; then
+    log "rental container active; deferring installer update to next tick"
+    return 0
+  fi
   tmp="$(mktemp)" || { log "mktemp failed; will retry next tick"; return 0; }
   trap 'rm -f -- "$tmp"' RETURN
   if ! curl --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 120 -fsSL \
-      "$INSTALLER_REPO/-/raw/$sha/install.sh" -o "$tmp"; then
-    log "download of installer $sha failed; will retry next tick"
+      "$INSTALLER_REPO/-/raw/${tag}/install.sh" -o "$tmp" 2>>"$UPDATE_LOG"; then
+    log "download of installer $tag failed; will retry next tick"
     return 0
   fi
-  log "applying installer $sha on channel '$channel'"
-  if bash "$tmp" --channel "$channel" >>"$UPDATE_LOG" 2>&1; then
-    printf '%s\n' "$sha" > "$INSTALLER_REV_FILE"
-    log "update to $sha applied; revision stamp recorded"
-  else
-    log "installer run for $sha failed; no stamp written, will retry next tick"
+  log "updating installer: ${current:-none} -> $tag on channel '$channel'"
+  rc=0
+  bash "$tmp" --channel "$channel" --updater >>"$UPDATE_LOG" 2>&1 || rc=$?
+  case "$rc" in
+    0)  write_stamp "$INSTALLER_VERSION_FILE" "$tag"
+        log "installer $tag applied" ;;
+    42) log "installer $tag deferred (rental became active before restart); will retry next tick" ;;
+    *)  log "installer run for $tag failed (exit $rc); will retry next tick" ;;
+  esac
+}
+
+sync_agent_repo() {
+  local tag=$1
+  if [[ -d "$HOSTING_DIR/.git" ]]; then
+    if git -C "$HOSTING_DIR" remote set-url origin "$HOSTING_REPO" >>"$UPDATE_LOG" 2>&1 &&
+       git -C "$HOSTING_DIR" fetch --depth 1 origin tag "$tag" >>"$UPDATE_LOG" 2>&1 &&
+       git -C "$HOSTING_DIR" reset --hard "$tag" >>"$UPDATE_LOG" 2>&1 &&
+       [[ -f "$HOSTING_DIR/uv.lock" ]]; then
+      return 0
+    fi
+    log "in-place agent update to $tag failed; re-cloning"
   fi
+  rm -rf -- "$HOSTING_DIR"
+  if git clone --depth 1 --branch "$tag" "$HOSTING_REPO" "$HOSTING_DIR" >>"$UPDATE_LOG" 2>&1 &&
+     [[ -f "$HOSTING_DIR/uv.lock" ]]; then
+    return 0
+  fi
+  rm -rf -- "$HOSTING_DIR"
+  return 1
+}
+
+update_agent() {
+  local tag=$1 current=$2
+  if rental_container_running; then
+    log "rental container active; deferring agent update to next tick"
+    return 0
+  fi
+  log "updating agent: ${current:-none} -> $tag"
+  if ! sync_agent_repo "$tag"; then
+    log "agent repo sync to $tag failed; will retry next tick"
+    return 0
+  fi
+  if ! (cd "$HOSTING_DIR" && env UV_PYTHON_INSTALL_DIR="$UV_PYTHON_DIR" UV_PROJECT_ENVIRONMENT="$VENV_DIR" \
+      "$UV_BIN" sync --frozen --no-dev) >>"$UPDATE_LOG" 2>&1; then
+    log "uv sync for agent $tag failed; will retry next tick"
+    return 0
+  fi
+  if rental_container_running; then
+    log "rental became active during agent update; skipping restart and stamp, will reconverge next tick"
+    return 0
+  fi
+  if ! systemctl restart "$SYSTEMD_SERVICE" >>"$UPDATE_LOG" 2>&1; then
+    log "restart of $SYSTEMD_SERVICE failed; will retry next tick"
+    return 0
+  fi
+  write_stamp "$AGENT_VERSION_FILE" "$tag"
+  log "agent $tag applied"
 }
 
 main() {
@@ -1205,33 +1382,29 @@ main() {
     exit 0
   fi
 
-  local channel sha current
+  local channel manifest agent_tag installer_tag current_agent current_installer
   channel="$(read_channel)"
 
-  if ! sha="$(resolve_remote_sha "$channel")" || [[ -z "$sha" ]]; then
-    log "could not resolve remote SHA for channel '$channel'; will retry next tick"
+  if ! manifest="$(fetch_manifest "$channel")" || [[ -z "$manifest" ]]; then
+    log "could not fetch manifest for channel '$channel'; will retry next tick"
     exit 0
   fi
 
-  if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
-    log "invalid remote sha '$sha' for channel '$channel'; will retry next tick"
+  agent_tag="$(manifest_field agent <<<"$manifest")"
+  installer_tag="$(manifest_field installer <<<"$manifest")"
+  if [[ ! "$agent_tag" =~ $TAG_REGEX || ! "$installer_tag" =~ $TAG_REGEX ]]; then
+    log "invalid manifest for channel '$channel' (agent='${agent_tag:-}' installer='${installer_tag:-}'); will retry next tick"
     exit 0
   fi
 
-  current=""
-  [[ -r "$INSTALLER_REV_FILE" ]] && current="$(< "$INSTALLER_REV_FILE")"
-  if [[ "$sha" == "$current" ]]; then
-    exit 0
+  current_installer="$(read_stamp "$INSTALLER_VERSION_FILE")"
+  current_agent="$(read_stamp "$AGENT_VERSION_FILE")"
+
+  if [[ "$installer_tag" != "$current_installer" ]]; then
+    update_installer "$channel" "$installer_tag" "$current_installer"
+  elif [[ "$agent_tag" != "$current_agent" ]]; then
+    update_agent "$agent_tag" "$current_agent"
   fi
-
-  log "channel '$channel' advanced: ${current:-none} -> $sha"
-
-  if rental_container_running; then
-    log "rental container active; busy, deferring update to next tick"
-    exit 0
-  fi
-
-  apply_update "$channel" "$sha"
   exit 0
 }
 
@@ -1256,24 +1429,43 @@ EOF
   task_ok "$UPDATE_SERVICE_UNIT written"
 }
 
+write_update_timer_unit() {
+  task_start "writing $UPDATE_TIMER_UNIT"
+  write_atomic 0644 "$UPDATE_TIMER_UNIT" <<EOF
+[Unit]
+Description=CLORE.AI hosting agent auto-update timer
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=30min
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  task_ok "$UPDATE_TIMER_UNIT written"
+}
+
 register_update_service() {
-  task_start "registering $UPDATE_SERVICE"
-  silently systemctl disable --now "$UPDATE_TIMER" || true
-  rm -f -- "$UPDATE_TIMER_UNIT"
+  task_start "enabling $UPDATE_TIMER"
   silently systemctl daemon-reload
-  task_ok "$UPDATE_SERVICE registered (operator-triggered; no autonomous timer)"
+  silently systemctl enable --now "$UPDATE_TIMER"
+  task_ok "$UPDATE_TIMER enabled (every 30min, first check 3min after boot)"
 }
 
 phase_updater() {
   write_channel_file
   write_update_check_script
   write_update_service_unit
+  write_update_timer_unit
   register_update_service
 }
 
 main() {
   parse_args "$@"
   readonly INIT_TOKEN
+  readonly UPDATER_MODE
   resolve_channel
   readonly CHANNEL
 
