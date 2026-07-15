@@ -125,8 +125,8 @@ On re-runs the installer also:
 - Upgrades Docker, the NVIDIA container toolkit, and base apt packages.
 - Re-pulls the baseline container images (a pull that stalls with no progress
   for 5 minutes is abandoned; an already-present local copy is kept).
-- Refreshes the hosting agent (`git fetch` + `git reset --hard` to the agent
-  tag published in the channel manifest).
+- Refreshes the hosting agent (`git fetch` + `git reset --hard` to the
+  channel's published agent release).
 - Reinstalls uv and the Python venv at `/opt/clore-hosting/.venv` if their
   pinned versions changed.
 - Restarts `clore-hosting.service` if a registration is already on disk.
@@ -143,80 +143,22 @@ The legacy channel names `main` and `dev` are still accepted (both as
 `--channel` values and in an existing `.channel` file) and are normalized to
 `stable` and `beta`.
 
-Each channel is described by a manifest — a small JSON document served by the
-CLORE.AI platform at `https://api.clore.ai/channels/<channel>` — pinning the
-agent and installer release tags **and their commit SHAs**. Tags are single
-monotonic integers per release (`v<int>`: agent `v21`, `v22`, …; installer
-`v1`, `v2`, …), with each channel simply pointing at one of them (`beta` is
-usually ahead of `stable`):
+Once installed, the host keeps itself up to date — you never need to re-run
+anything by hand. A systemd timer (`clore-update.timer` — first check 3 minutes
+after boot, then every 30 minutes) asks the CLORE.AI platform for the channel's
+current release and applies it automatically. Three guarantees:
 
-```json
-{"agent": "v22", "agent_commit": "<40-hex>", "installer": "v2", "installer_commit": "<40-hex>"}
-```
+- **Verified** — every release is pinned to an exact commit and verified
+  before anything runs; a tampered or moved release is refused.
+- **Never downgraded** — a host only ever moves forward to newer releases.
+  The one exception is an explicit channel switch: `stable` usually trails
+  `beta`, so switching a beta box back to stable rolls it onto the current
+  stable release.
+- **Never during a rental** — if a rental container is running, the update
+  (including the final service restart) waits for a later check. A paying
+  customer's session is never interrupted.
 
-Two integrity guards protect what runs as root on the host:
-
-- **Anti-rollback** — a component is applied only when the manifest tag is
-  *strictly newer* than the installed one; a manifest naming an older tag is
-  refused, so the fleet can't be downgraded to a known-vulnerable release.
-  One deliberate exception: an explicit channel switch (`--channel` naming a
-  different channel than the recorded one) warns and applies the target
-  channel's pinned release even when it is older — that's what makes a
-  beta → stable switch possible.
-- **Commit pinning** — after fetching a tag the installer verifies the
-  checked-out commit equals the manifest's pin and refuses (scrubbing the
-  checkout) if a tag was moved to different code.
-
-Cutting a release is a platform-side act: the channel's manifest is updated to
-point at the new tags **and their commit SHAs** (`git rev-parse <tag>^{commit}`),
-and the fleet converges on the next update ticks. The installer is downloaded
-from this repo at the pinned installer commit, and the agent from its repo at
-the pinned agent tag+commit.
-
-Release checklist: when tagging a new installer release, bump the
-`INSTALLER_VERSION` constant in `install.sh` to the tag being cut (e.g. `v3`
-when cutting the release after `v2`). The auto-updater stamps
-`.installer-version` with the manifest tag it just applied (authoritative), so
-the constant is informational — but a stale constant misreports the version on
-manual installs.
-
-A systemd timer (`clore-update.timer` — first check 3 minutes after boot, then
-every 30 minutes with up to 15 minutes of random jitter) runs
-`check-update.sh`, which compares the channel manifest against the version
-stamps in `/opt/clore-hosting/.agent-version` and
-`/opt/clore-hosting/.installer-version`:
-
-- **Installer tag newer** — downloads `install.sh` at the manifest's
-  installer commit and re-runs the full installer (`--updater` mode), which
-  stamps both versions on success.
-- **Agent tag newer** — updates only the agent checkout to the manifest's
-  agent tag, verifies it matches the pinned commit, re-syncs its Python
-  dependencies, restarts the service, and stamps the agent version.
-- **Same or older tag** — nothing to do. An older tag is refused, not applied
-  (anti-rollback).
-
-Updates never interrupt a paying rental: any check that finds a rental
-container running defers the update — including the final service restart —
-to a later tick.
-
-### Pausing updates (kill-switch)
-
-Two ways to stop auto-updates:
-
-- **This host** — create the flag file; the updater then does nothing until you
-  remove it. It does **not** block a manual `install.sh` re-run, so you can still
-  fix or recover the box:
-  ```bash
-  touch /opt/clore-hosting/.updates-disabled   # pause auto-updates here
-  rm    /opt/clore-hosting/.updates-disabled   # resume
-  ```
-- **A whole channel** — the platform can set `"paused": true` on the channel
-  manifest, freezing auto-updates for every host on that channel until it's
-  cleared (used to halt a bad rollout).
-
-Because of anti-rollback, "rolling back" is **not** pointing the manifest at an
-older tag (hosts refuse that) — the platform cuts a new, higher-numbered release
-carrying the corrected code, optionally freezing the channel first.
+Every check and its outcome is logged to `/var/log/clore-update.log`.
 
 The channel resolves as `--channel` flag > existing `.channel` file > `stable`,
 so re-running the installer without the flag never changes an existing channel —
