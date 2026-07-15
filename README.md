@@ -146,12 +146,12 @@ The legacy channel names `main` and `dev` are still accepted (both as
 Each channel is described by a manifest — a small JSON document served by the
 CLORE.AI platform at `https://api.clore.ai/channels/<channel>` — pinning the
 agent and installer release tags **and their commit SHAs**. Tags are single
-monotonic integers per release (`v<int>`: agent `v23`, `v24`, …; installer
-`v4`, `v5`, …), with each channel simply pointing at one of them (`beta` is
+monotonic integers per release (`v<int>`: agent `v21`, `v22`, …; installer
+`v1`, `v2`, …), with each channel simply pointing at one of them (`beta` is
 usually ahead of `stable`):
 
 ```json
-{"agent": "v24", "agent_commit": "<40-hex>", "installer": "v4", "installer_commit": "<40-hex>"}
+{"agent": "v22", "agent_commit": "<40-hex>", "installer": "v2", "installer_commit": "<40-hex>"}
 ```
 
 Two integrity guards protect what runs as root on the host:
@@ -159,6 +159,10 @@ Two integrity guards protect what runs as root on the host:
 - **Anti-rollback** — a component is applied only when the manifest tag is
   *strictly newer* than the installed one; a manifest naming an older tag is
   refused, so the fleet can't be downgraded to a known-vulnerable release.
+  One deliberate exception: an explicit channel switch (`--channel` naming a
+  different channel than the recorded one) warns and applies the target
+  channel's pinned release even when it is older — that's what makes a
+  beta → stable switch possible.
 - **Commit pinning** — after fetching a tag the installer verifies the
   checked-out commit equals the manifest's pin and refuses (scrubbing the
   checkout) if a tag was moved to different code.
@@ -170,8 +174,8 @@ from this repo at the pinned installer commit, and the agent from its repo at
 the pinned agent tag+commit.
 
 Release checklist: when tagging a new installer release, bump the
-`INSTALLER_VERSION` constant in `install.sh` to the tag being cut (e.g. `v5`
-when cutting the release after `v4`). The auto-updater stamps
+`INSTALLER_VERSION` constant in `install.sh` to the tag being cut (e.g. `v3`
+when cutting the release after `v2`). The auto-updater stamps
 `.installer-version` with the manifest tag it just applied (authoritative), so
 the constant is informational — but a stale constant misreports the version on
 manual installs.
@@ -214,10 +218,10 @@ Because of anti-rollback, "rolling back" is **not** pointing the manifest at an
 older tag (hosts refuse that) — the platform cuts a new, higher-numbered release
 carrying the corrected code, optionally freezing the channel first.
 
-The channel is written only when you pass `--channel` explicitly, or on a first
-install when no channel file exists yet. Re-running the installer without the
-flag never changes an existing channel, so a beta box stays on beta. To put a
-box on the beta channel, install from the `dev` one-liner and pass the flag:
+The channel resolves as `--channel` flag > existing `.channel` file > `stable`,
+so re-running the installer without the flag never changes an existing channel —
+a beta box stays on beta. To put a box on the beta channel, install from the
+`dev` one-liner and pass the flag:
 
 ```bash
 bash <(curl -s https://gitlab.com/cloreai-public/hosting-agent-installer/-/raw/dev/install.sh) --channel beta
