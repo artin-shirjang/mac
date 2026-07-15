@@ -836,7 +836,11 @@ configure_docker_for_nvidia() {
   local desired runtimes
   desired="$(mktemp)"
   TMP_FILES+=("$desired")
-  [[ -f "$DOCKER_DAEMON_JSON" ]] && cat "$DOCKER_DAEMON_JSON" > "$desired"
+  if [[ -s "$DOCKER_DAEMON_JSON" ]]; then
+    cat "$DOCKER_DAEMON_JSON" > "$desired"
+  else
+    printf '{}\n' > "$desired"
+  fi
   silently nvidia-ctk runtime configure --runtime=docker --config "$desired"
 
   runtimes=$(docker info --format '{{json .Runtimes}}' 2>/dev/null || echo '')
