@@ -55,7 +55,7 @@ readonly NVIDIA_LIST=/etc/apt/sources.list.d/nvidia-container-toolkit.list
 readonly SYSTEMD_SERVICE=clore-hosting.service
 readonly SYSTEMD_UNIT="/etc/systemd/system/$SYSTEMD_SERVICE"
 
-readonly INSTALLER_VERSION=v4
+readonly INSTALLER_VERSION=v2
 readonly INSTALLER_REPO=https://gitlab.com/cloreai-public/hosting-agent-installer
 readonly CHANNELS_BASE_URL=https://api.clore.ai/channels
 readonly CHANNEL_FILE="$CLORE_DIR/.channel"
@@ -106,6 +106,8 @@ fi
 
 INIT_TOKEN=""
 CHANNEL=""
+CHANNEL_FLAG=""
+CHANNEL_PREVIOUS=""
 UPDATER_MODE=0
 AGENT_TAG=""
 AGENT_COMMIT=""
@@ -280,6 +282,7 @@ parse_args() {
         [[ -n "${2:-}" ]] || die "--channel requires a value"
         CHANNEL="$(normalize_channel "$2")" \
           || die "invalid --channel '$2' (expected stable or beta)"
+        CHANNEL_FLAG="$CHANNEL"
         shift 2 ;;
       --updater)
         UPDATER_MODE=1
@@ -844,6 +847,12 @@ configure_docker_for_nvidia() {
     return 0
   fi
 
+  if (( UPDATER_MODE )) && rental_container_running; then
+    stop_spinner
+    warn "rental container active; deferring docker restart (updater retries next tick)"
+    exit 42
+  fi
+
   write_atomic 0644 "$DOCKER_DAEMON_JSON" < "$desired"
   task_ok "NVIDIA runtime registered"
 
@@ -987,7 +996,11 @@ sync_hosting_repo() {
     current="${current//[[:space:]]/}"
   fi
   if [[ -n "$current" ]] && (( $(tag_num "$AGENT_TAG") < $(tag_num "$current") )); then
-    die "manifest pins agent $AGENT_TAG, older than the installed $current — refusing downgrade (remove $AGENT_VERSION_FILE to override)"
+    if is_channel_switch; then
+      warn "channel switch $CHANNEL_PREVIOUS -> $CHANNEL: applying agent $AGENT_TAG over the installed $current"
+    else
+      die "manifest pins agent $AGENT_TAG, older than the installed $current — refusing downgrade (remove $AGENT_VERSION_FILE to override)"
+    fi
   fi
 
   if [[ -d "$dir/.git" ]]; then
@@ -1219,11 +1232,20 @@ normalize_channel() {
   esac
 }
 
+is_channel_switch() {
+  (( ! UPDATER_MODE )) \
+    && [[ -n "$CHANNEL_FLAG" && -n "$CHANNEL_PREVIOUS" && "$CHANNEL_FLAG" != "$CHANNEL_PREVIOUS" ]]
+}
+
 resolve_channel() {
-  local raw="$CHANNEL"
-  if [[ -z "$raw" && -r "$CHANNEL_FILE" ]]; then
-    raw="$(< "$CHANNEL_FILE")"
-    raw="${raw//[[:space:]]/}"
+  local raw="$CHANNEL" existing=""
+  if [[ -r "$CHANNEL_FILE" ]]; then
+    existing="$(< "$CHANNEL_FILE")"
+    existing="${existing//[[:space:]]/}"
+    CHANNEL_PREVIOUS="$(normalize_channel "$existing")" || CHANNEL_PREVIOUS=""
+  fi
+  if [[ -z "$raw" ]]; then
+    raw="$existing"
   fi
   CHANNEL="$(normalize_channel "$raw")" || CHANNEL=stable
 }
