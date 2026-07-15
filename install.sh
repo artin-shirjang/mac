@@ -62,6 +62,7 @@ readonly CHANNEL_FILE="$CLORE_DIR/.channel"
 readonly AGENT_VERSION_FILE="$CLORE_DIR/.agent-version"
 readonly INSTALLER_VERSION_FILE="$CLORE_DIR/.installer-version"
 readonly TAG_REGEX='^v[0-9]+$'
+readonly COMMIT_REGEX='^[0-9a-f]{40}$'
 readonly UPDATE_CHECK_SCRIPT="$CLORE_DIR/check-update.sh"
 readonly UPDATE_LOG=/var/log/clore-update.log
 readonly UPDATE_LOCK_FILE="$RUNTIME_DIR/update.lock"
@@ -69,6 +70,7 @@ readonly UPDATE_SERVICE=clore-update.service
 readonly UPDATE_TIMER=clore-update.timer
 readonly UPDATE_SERVICE_UNIT="/etc/systemd/system/$UPDATE_SERVICE"
 readonly UPDATE_TIMER_UNIT="/etc/systemd/system/$UPDATE_TIMER"
+readonly UPDATE_DISABLE_FLAG="$CLORE_DIR/.updates-disabled"
 
 NETWORK_PROBES=(
   "Docker apt repo|https://download.docker.com/linux/ubuntu/gpg"
@@ -106,6 +108,7 @@ INIT_TOKEN=""
 CHANNEL=""
 UPDATER_MODE=0
 AGENT_TAG=""
+AGENT_COMMIT=""
 TMP_FILES=()
 LOCK_FD=
 
@@ -945,7 +948,7 @@ manifest_field() {
 
 fetch_channel_manifest() {
   local url="$CHANNELS_BASE_URL/${CHANNEL}"
-  local body installer_tag
+  local body installer_tag installer_commit
 
   task_start "fetching channel manifest for '$CHANNEL'"
   body="$(curl --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 60 -fsSL \
@@ -953,16 +956,39 @@ fetch_channel_manifest() {
     || die "could not fetch channel manifest $url — check outbound HTTPS to api.clore.ai (details in $LOG_FILE)"
 
   AGENT_TAG="$(manifest_field agent <<<"$body")"
+  AGENT_COMMIT="$(manifest_field agent_commit <<<"$body")"
   installer_tag="$(manifest_field installer <<<"$body")"
+  installer_commit="$(manifest_field installer_commit <<<"$body")"
   [[ "$AGENT_TAG" =~ $TAG_REGEX ]] \
     || die "channel manifest $url is invalid: missing or malformed 'agent' tag"
   [[ "$installer_tag" =~ $TAG_REGEX ]] \
     || die "channel manifest $url is invalid: missing or malformed 'installer' tag"
-  task_ok "channel '$CHANNEL': agent $AGENT_TAG, installer $installer_tag"
+  [[ "$AGENT_COMMIT" =~ $COMMIT_REGEX ]] \
+    || die "channel manifest $url is invalid: missing or malformed 'agent_commit' (need a 40-hex commit pin)"
+  [[ "$installer_commit" =~ $COMMIT_REGEX ]] \
+    || die "channel manifest $url is invalid: missing or malformed 'installer_commit' (need a 40-hex commit pin)"
+  task_ok "channel '$CHANNEL': agent $AGENT_TAG ($AGENT_COMMIT), installer $installer_tag ($installer_commit)"
+}
+
+tag_num() {
+  local t=$1
+  if [[ "$t" =~ ^v([0-9]+)$ ]]; then
+    printf '%s' "$((10#${BASH_REMATCH[1]}))"
+  else
+    printf '%s' '-1'
+  fi
 }
 
 sync_hosting_repo() {
-  local dir="$CLORE_DIR/hosting"
+  local dir="$CLORE_DIR/hosting" got current=""
+
+  if [[ -r "$AGENT_VERSION_FILE" ]]; then
+    current="$(< "$AGENT_VERSION_FILE")"
+    current="${current//[[:space:]]/}"
+  fi
+  if [[ -n "$current" ]] && (( $(tag_num "$AGENT_TAG") < $(tag_num "$current") )); then
+    die "manifest pins agent $AGENT_TAG, older than the installed $current — refusing downgrade (remove $AGENT_VERSION_FILE to override)"
+  fi
 
   if [[ -d "$dir/.git" ]]; then
     task_start "updating hosting repo to $AGENT_TAG"
@@ -970,7 +996,12 @@ sync_hosting_repo() {
        silently git -C "$dir" fetch --depth 1 origin tag "$AGENT_TAG" && \
        silently git -C "$dir" reset --hard "$AGENT_TAG" && \
        [[ -f "$dir/uv.lock" ]]; then
-      task_ok "updated hosting repo to $AGENT_TAG"
+      got="$(git -C "$dir" rev-parse HEAD 2>/dev/null || true)"
+      if [[ "$got" != "$AGENT_COMMIT" ]]; then
+        rm -rf -- "$dir"
+        die "hosting repo $AGENT_TAG resolved to ${got:-unknown} but manifest pins $AGENT_COMMIT — refusing (the tag may have been moved)"
+      fi
+      task_ok "updated hosting repo to $AGENT_TAG ($AGENT_COMMIT)"
       return 0
     fi
     silently printf '[clore-install] update to %s failed or produced no uv.lock; re-cloning\n' "$AGENT_TAG"
@@ -978,13 +1009,15 @@ sync_hosting_repo() {
   rm -rf -- "$dir"
 
   task_start "cloning hosting repo at $AGENT_TAG"
-  if silently git clone --depth 1 --branch "$AGENT_TAG" "$HOSTING_REPO" "$dir"; then
-    if [[ -f "$dir/uv.lock" ]]; then
-      silently printf '[clore-install] cloned hosting repo from %s at %s\n' "$HOSTING_REPO" "$AGENT_TAG"
-      task_ok "cloned hosting repo at $AGENT_TAG"
-      return 0
+  if silently git clone --depth 1 --branch "$AGENT_TAG" "$HOSTING_REPO" "$dir" && [[ -f "$dir/uv.lock" ]]; then
+    got="$(git -C "$dir" rev-parse HEAD 2>/dev/null || true)"
+    if [[ "$got" != "$AGENT_COMMIT" ]]; then
+      rm -rf -- "$dir"
+      die "cloned hosting repo $AGENT_TAG resolved to ${got:-unknown} but manifest pins $AGENT_COMMIT — refusing (the tag may have been moved)"
     fi
-    silently printf '[clore-install] clone of %s produced no uv.lock\n' "$AGENT_TAG"
+    silently printf '[clore-install] cloned hosting repo from %s at %s (%s)\n' "$HOSTING_REPO" "$AGENT_TAG" "$AGENT_COMMIT"
+    task_ok "cloned hosting repo at $AGENT_TAG ($AGENT_COMMIT)"
+    return 0
   fi
   rm -rf -- "$dir"
   die "could not obtain hosting repository at $AGENT_TAG from $HOSTING_REPO (clone failed or uv.lock missing)"
@@ -1223,9 +1256,11 @@ SYSTEMD_SERVICE=$SYSTEMD_SERVICE
 UPDATE_LOG=$UPDATE_LOG
 UPDATE_LOCK=$UPDATE_LOCK_FILE
 INSTALL_LOCK=$LOCK_FILE
+UPDATE_DISABLE_FLAG=$UPDATE_DISABLE_FLAG
 EOT
     cat <<'EOT'
 TAG_REGEX='^v[0-9]+$'
+COMMIT_REGEX='^[0-9a-f]{40}$'
 
 set -Eeuo pipefail
 shopt -s inherit_errexit
@@ -1288,6 +1323,21 @@ rental_container_running() {
   grep -Eq '^(clore-order|C\.)' <<<"$names"
 }
 
+tag_num() {
+  local t=$1
+  if [[ "$t" =~ ^v([0-9]+)$ ]]; then
+    printf '%s' "$((10#${BASH_REMATCH[1]}))"
+  else
+    printf '%s' '-1'
+  fi
+}
+
+verify_agent_commit() {
+  local dir=$1 want=$2 got
+  got="$(git -C "$dir" rev-parse HEAD 2>/dev/null || true)"
+  [[ "$got" == "$want" ]]
+}
+
 manifest_field() {
   local key=$1
   tr -d '[:space:]' | sed -n "s/.*\"${key}\":\"\([^\"]*\)\".*/\1/p"
@@ -1300,7 +1350,7 @@ fetch_manifest() {
 }
 
 update_installer() {
-  local channel=$1 tag=$2 current=$3 tmp rc
+  local channel=$1 tag=$2 commit=$3 current=$4 tmp rc
   if rental_container_running; then
     log "rental container active; deferring installer update to next tick"
     return 0
@@ -1308,11 +1358,11 @@ update_installer() {
   tmp="$(mktemp)" || { log "mktemp failed; will retry next tick"; return 0; }
   trap 'rm -f -- "$tmp"' RETURN
   if ! curl --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 120 -fsSL \
-      "$INSTALLER_REPO/-/raw/${tag}/install.sh" -o "$tmp" 2>>"$UPDATE_LOG"; then
-    log "download of installer $tag failed; will retry next tick"
+      "$INSTALLER_REPO/-/raw/${commit}/install.sh" -o "$tmp" 2>>"$UPDATE_LOG"; then
+    log "download of installer $tag ($commit) failed; will retry next tick"
     return 0
   fi
-  log "updating installer: ${current:-none} -> $tag on channel '$channel'"
+  log "updating installer: ${current:-none} -> $tag ($commit) on channel '$channel'"
   rc=0
   bash "$tmp" --channel "$channel" --updater >>"$UPDATE_LOG" 2>&1 || rc=$?
   case "$rc" in
@@ -1324,33 +1374,41 @@ update_installer() {
 }
 
 sync_agent_repo() {
-  local tag=$1
+  local tag=$1 commit=$2 got
   if [[ -d "$HOSTING_DIR/.git" ]]; then
     if git -C "$HOSTING_DIR" remote set-url origin "$HOSTING_REPO" >>"$UPDATE_LOG" 2>&1 &&
        git -C "$HOSTING_DIR" fetch --depth 1 origin tag "$tag" >>"$UPDATE_LOG" 2>&1 &&
        git -C "$HOSTING_DIR" reset --hard "$tag" >>"$UPDATE_LOG" 2>&1 &&
        [[ -f "$HOSTING_DIR/uv.lock" ]]; then
-      return 0
+      if verify_agent_commit "$HOSTING_DIR" "$commit"; then
+        return 0
+      fi
+      got="$(git -C "$HOSTING_DIR" rev-parse HEAD 2>/dev/null || true)"
+      log "agent $tag resolved to ${got:-unknown} but manifest pins $commit; refusing in-place update (tag may have moved)"
     fi
     log "in-place agent update to $tag failed; re-cloning"
   fi
   rm -rf -- "$HOSTING_DIR"
   if git clone --depth 1 --branch "$tag" "$HOSTING_REPO" "$HOSTING_DIR" >>"$UPDATE_LOG" 2>&1 &&
      [[ -f "$HOSTING_DIR/uv.lock" ]]; then
-    return 0
+    if verify_agent_commit "$HOSTING_DIR" "$commit"; then
+      return 0
+    fi
+    got="$(git -C "$HOSTING_DIR" rev-parse HEAD 2>/dev/null || true)"
+    log "cloned agent $tag resolved to ${got:-unknown} but manifest pins $commit; refusing (tag may have moved)"
   fi
   rm -rf -- "$HOSTING_DIR"
   return 1
 }
 
 update_agent() {
-  local tag=$1 current=$2
+  local tag=$1 commit=$2 current=$3
   if rental_container_running; then
     log "rental container active; deferring agent update to next tick"
     return 0
   fi
-  log "updating agent: ${current:-none} -> $tag"
-  if ! sync_agent_repo "$tag"; then
+  log "updating agent: ${current:-none} -> $tag ($commit)"
+  if ! sync_agent_repo "$tag" "$commit"; then
     log "agent repo sync to $tag failed; will retry next tick"
     return 0
   fi
@@ -1377,12 +1435,18 @@ main() {
   exec 9>"$UPDATE_LOCK"
   flock -n 9 || exit 0
 
+  if [[ -e "$UPDATE_DISABLE_FLAG" ]]; then
+    log "auto-update disabled: kill-switch present at $UPDATE_DISABLE_FLAG; skipping (remove the file to re-enable)"
+    exit 0
+  fi
+
   if install_running; then
     log "manual install in progress; deferring this tick"
     exit 0
   fi
 
-  local channel manifest agent_tag installer_tag current_agent current_installer
+  local channel manifest paused agent_tag agent_commit installer_tag installer_commit
+  local current_agent current_installer
   channel="$(read_channel)"
 
   if ! manifest="$(fetch_manifest "$channel")" || [[ -z "$manifest" ]]; then
@@ -1390,20 +1454,34 @@ main() {
     exit 0
   fi
 
+  paused="$(manifest_field paused <<<"$manifest")"
+  if [[ "$paused" == "1" || "$paused" == "true" ]]; then
+    log "auto-update paused for channel '$channel' by manifest (paused=$paused); skipping"
+    exit 0
+  fi
+
   agent_tag="$(manifest_field agent <<<"$manifest")"
+  agent_commit="$(manifest_field agent_commit <<<"$manifest")"
   installer_tag="$(manifest_field installer <<<"$manifest")"
+  installer_commit="$(manifest_field installer_commit <<<"$manifest")"
   if [[ ! "$agent_tag" =~ $TAG_REGEX || ! "$installer_tag" =~ $TAG_REGEX ]]; then
     log "invalid manifest for channel '$channel' (agent='${agent_tag:-}' installer='${installer_tag:-}'); will retry next tick"
+    exit 0
+  fi
+  if [[ ! "$agent_commit" =~ $COMMIT_REGEX || ! "$installer_commit" =~ $COMMIT_REGEX ]]; then
+    log "manifest for channel '$channel' is missing commit pins (agent_commit='${agent_commit:-}' installer_commit='${installer_commit:-}'); refusing update, will retry next tick"
     exit 0
   fi
 
   current_installer="$(read_stamp "$INSTALLER_VERSION_FILE")"
   current_agent="$(read_stamp "$AGENT_VERSION_FILE")"
 
-  if [[ "$installer_tag" != "$current_installer" ]]; then
-    update_installer "$channel" "$installer_tag" "$current_installer"
-  elif [[ "$agent_tag" != "$current_agent" ]]; then
-    update_agent "$agent_tag" "$current_agent"
+  if (( $(tag_num "$installer_tag") > $(tag_num "$current_installer") )); then
+    update_installer "$channel" "$installer_tag" "$installer_commit" "$current_installer"
+  elif (( $(tag_num "$agent_tag") > $(tag_num "$current_agent") )); then
+    update_agent "$agent_tag" "$agent_commit" "$current_agent"
+  else
+    log "channel '$channel' up to date (installer $installer_tag<=${current_installer:-none}, agent $agent_tag<=${current_agent:-none}); nothing to do"
   fi
   exit 0
 }

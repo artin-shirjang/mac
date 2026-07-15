@@ -145,18 +145,29 @@ The legacy channel names `main` and `dev` are still accepted (both as
 
 Each channel is described by a manifest — a small JSON document served by the
 CLORE.AI platform at `https://api.clore.ai/channels/<channel>` — pinning the
-agent and installer release tags. Tags are single monotonic integers per
-release (`v<int>`: agent `v23`, `v24`, …; installer `v4`, `v5`, …), with each
-channel simply pointing at one of them (`beta` is usually ahead of `stable`):
+agent and installer release tags **and their commit SHAs**. Tags are single
+monotonic integers per release (`v<int>`: agent `v23`, `v24`, …; installer
+`v4`, `v5`, …), with each channel simply pointing at one of them (`beta` is
+usually ahead of `stable`):
 
 ```json
-{"agent": "v24", "installer": "v4"}
+{"agent": "v24", "agent_commit": "<40-hex>", "installer": "v4", "installer_commit": "<40-hex>"}
 ```
 
+Two integrity guards protect what runs as root on the host:
+
+- **Anti-rollback** — a component is applied only when the manifest tag is
+  *strictly newer* than the installed one; a manifest naming an older tag is
+  refused, so the fleet can't be downgraded to a known-vulnerable release.
+- **Commit pinning** — after fetching a tag the installer verifies the
+  checked-out commit equals the manifest's pin and refuses (scrubbing the
+  checkout) if a tag was moved to different code.
+
 Cutting a release is a platform-side act: the channel's manifest is updated to
-point at the new tags, and the fleet converges on the next update ticks. The
-installer itself is still downloaded from this repo at the pinned installer
-tag, and the agent from its repo at the pinned agent tag.
+point at the new tags **and their commit SHAs** (`git rev-parse <tag>^{commit}`),
+and the fleet converges on the next update ticks. The installer is downloaded
+from this repo at the pinned installer commit, and the agent from its repo at
+the pinned agent tag+commit.
 
 Release checklist: when tagging a new installer release, bump the
 `INSTALLER_VERSION` constant in `install.sh` to the tag being cut (e.g. `v5`
@@ -171,16 +182,37 @@ every 30 minutes with up to 15 minutes of random jitter) runs
 stamps in `/opt/clore-hosting/.agent-version` and
 `/opt/clore-hosting/.installer-version`:
 
-- **Installer out of date** — downloads `install.sh` at the manifest's
-  installer tag and re-runs the full installer (`--updater` mode), which
+- **Installer tag newer** — downloads `install.sh` at the manifest's
+  installer commit and re-runs the full installer (`--updater` mode), which
   stamps both versions on success.
-- **Agent out of date** — updates only the agent checkout to the manifest's
-  agent tag, re-syncs its Python dependencies, restarts the service, and
-  stamps the agent version.
+- **Agent tag newer** — updates only the agent checkout to the manifest's
+  agent tag, verifies it matches the pinned commit, re-syncs its Python
+  dependencies, restarts the service, and stamps the agent version.
+- **Same or older tag** — nothing to do. An older tag is refused, not applied
+  (anti-rollback).
 
 Updates never interrupt a paying rental: any check that finds a rental
 container running defers the update — including the final service restart —
 to a later tick.
+
+### Pausing updates (kill-switch)
+
+Two ways to stop auto-updates:
+
+- **This host** — create the flag file; the updater then does nothing until you
+  remove it. It does **not** block a manual `install.sh` re-run, so you can still
+  fix or recover the box:
+  ```bash
+  touch /opt/clore-hosting/.updates-disabled   # pause auto-updates here
+  rm    /opt/clore-hosting/.updates-disabled   # resume
+  ```
+- **A whole channel** — the platform can set `"paused": true` on the channel
+  manifest, freezing auto-updates for every host on that channel until it's
+  cleared (used to halt a bad rollout).
+
+Because of anti-rollback, "rolling back" is **not** pointing the manifest at an
+older tag (hosts refuse that) — the platform cuts a new, higher-numbered release
+carrying the corrected code, optionally freezing the channel first.
 
 The channel is written only when you pass `--channel` explicitly, or on a first
 install when no channel file exists yet. Re-running the installer without the
