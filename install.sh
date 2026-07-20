@@ -72,6 +72,19 @@ readonly UPDATE_SERVICE_UNIT="/etc/systemd/system/$UPDATE_SERVICE"
 readonly UPDATE_TIMER_UNIT="/etc/systemd/system/$UPDATE_TIMER"
 readonly UPDATE_DISABLE_FLAG="$CLORE_DIR/.updates-disabled"
 
+readonly ONBOARDING_REPO=https://gitlab.com/cloreai-public/onboarding
+readonly ONBOARDING_DIR="$CLORE_DIR/onboarding"
+readonly ONBOARDING_CONFIG_FILE="$CLORE_DIR/onboarding.json"
+readonly ONBOARDING_SERVICE=clore-onboarding.service
+readonly ONBOARDING_UNIT="/etc/systemd/system/$ONBOARDING_SERVICE"
+readonly ONBOARDING_TIMER=clore-onboarding.timer
+readonly ONBOARDING_TIMER_UNIT="/etc/systemd/system/$ONBOARDING_TIMER"
+readonly ONBOARDING_VENV_DIR="$CLORE_DIR/.venv-onboarding"
+readonly ONBOARDING_CLEANUP_SCRIPT="$CLORE_DIR/onboarding-cleanup.sh"
+readonly ONBOARDING_CONFIG_MAX_LEN=8192
+readonly ONBOARDING_CONFIG_REGEX='^[A-Za-z0-9+/=]+$'
+readonly ONBOARDING_MIN_AGENT_TAG=v23
+
 NETWORK_PROBES=(
   "Docker apt repo|https://download.docker.com/linux/ubuntu/gpg"
   "NVIDIA apt repo|https://nvidia.github.io/libnvidia-container/gpgkey"
@@ -105,12 +118,16 @@ else
 fi
 
 INIT_TOKEN=""
+ONBOARDING_CONFIG=""
+ONBOARDING_DAEMON_CHANGED=0
 CHANNEL=""
 CHANNEL_FLAG=""
 CHANNEL_PREVIOUS=""
 UPDATER_MODE=0
 AGENT_TAG=""
 AGENT_COMMIT=""
+ONBOARDING_TAG=""
+ONBOARDING_COMMIT=""
 TMP_FILES=()
 LOCK_FD=
 
@@ -138,6 +155,7 @@ INSTALL_PHASES=(
   "Enabling services:phase_enable"
   "Installing auto-updater:phase_updater"
   "Pre-pulling container images:prepull_images"
+  "Configuring mass onboarding:phase_onboarding"
   "Finalising installation:finalize_install"
 )
 readonly INSTALL_PHASES
@@ -243,6 +261,13 @@ Installs and configures the CLORE.AI hosting agent.
 
 Options:
   --init-token <token>        Register the host using the given 48-char token.
+  --onboarding-config <b64>   Mass-onboarding mode: install the self-registering
+                              onboarding daemon instead of registering a single
+                              init token. Takes one base64 config blob
+                              ({auth, mrl, autoprice}); the daemon registers this
+                              machine against your account automatically. Mutually
+                              exclusive with --init-token. See "Mass onboarding
+                              (Ubuntu)" in the README for how to build the blob.
   --channel <stable|beta>     Auto-update channel to track (default: stable).
                               Legacy values main/dev are accepted as aliases
                               for stable/beta.
@@ -260,6 +285,10 @@ Behavior on re-run:
     previous auth is restored.
   * If an existing auth file is found and no --init-token is supplied,
     the hosting agent is silently upgraded to the latest version.
+  * If an onboarding config is already on disk and neither --init-token nor
+    --onboarding-config is supplied (an auto-update or channel switch), the
+    onboarding daemon and its config are preserved and the host is never
+    re-registered with an init token — mass-onboarding state is never disturbed.
   * The NVIDIA driver is checked via 'nvidia-smi'; if it's missing or
     reports no GPUs the installer exits with hints for installing one.
     If 'ubuntu-drivers' recommends a newer major version than what's
@@ -278,6 +307,10 @@ parse_args() {
         [[ -n "${2:-}" ]] || die "--init-token requires a value"
         INIT_TOKEN="${2//[[:space:]]/}"
         shift 2 ;;
+      --onboarding-config)
+        [[ -n "${2:-}" ]] || die "--onboarding-config requires a value"
+        ONBOARDING_CONFIG="${2//[[:space:]]/}"
+        shift 2 ;;
       --channel)
         [[ -n "${2:-}" ]] || die "--channel requires a value"
         CHANNEL="$(normalize_channel "$2")" \
@@ -295,6 +328,9 @@ parse_args() {
         exit 1 ;;
     esac
   done
+
+  [[ -z "$INIT_TOKEN" || -z "$ONBOARDING_CONFIG" ]] \
+    || die "--init-token and --onboarding-config are mutually exclusive"
 }
 
 cleanup() {
@@ -351,6 +387,8 @@ dump_versions() {
     lines+=("hosting commit: $(git -C "$CLORE_DIR/hosting" rev-parse HEAD 2>/dev/null || echo unavailable)")
     lines+=("hosting describe: $(git -C "$CLORE_DIR/hosting" describe --tags --always --dirty 2>/dev/null || echo unavailable)")
   fi
+  [[ -d "$ONBOARDING_DIR/.git" ]] \
+    && lines+=("onboarding commit: $(git -C "$ONBOARDING_DIR" rev-parse HEAD 2>/dev/null || echo unavailable)")
   [[ -r "$AGENT_VERSION_FILE" ]] \
     && lines+=("agent version stamp: $(< "$AGENT_VERSION_FILE")")
   [[ -r "$INSTALLER_VERSION_FILE" ]] \
@@ -657,6 +695,33 @@ validate_init_token() {
   task_ok "init token accepted"
 }
 
+decode_onboarding_config() {
+  local b64="$ONBOARDING_CONFIG" json
+  case $(( ${#b64} % 4 )) in
+    1) return 1 ;;
+    2) b64+='==' ;;
+    3) b64+='=' ;;
+  esac
+  json="$(printf '%s' "$b64" | base64 -d 2>/dev/null)" || return 1
+  [[ "$json" == '{'*'}' ]] || return 1
+  printf '%s' "$json"
+}
+
+validate_onboarding_config() {
+  [[ -n "$ONBOARDING_CONFIG" ]] || return 0
+  task_start "validating onboarding config"
+  (( ${#ONBOARDING_CONFIG} <= ONBOARDING_CONFIG_MAX_LEN )) \
+    || die "onboarding config too long (${#ONBOARDING_CONFIG} chars, max $ONBOARDING_CONFIG_MAX_LEN)"
+  [[ "$ONBOARDING_CONFIG" =~ $ONBOARDING_CONFIG_REGEX ]] \
+    || die "onboarding config is not base64 (expected chars A-Za-z0-9+/=)"
+  local decoded
+  decoded="$(decode_onboarding_config)" \
+    || die "onboarding config does not decode to a base64 JSON object"
+  grep -Eq '"auth"[[:space:]]*:[[:space:]]*"[^"]+"' <<<"$decoded" \
+    || die "onboarding config JSON must contain a non-empty string \"auth\" field"
+  task_ok "onboarding config accepted"
+}
+
 install_base_packages() {
   task_start "refreshing apt cache"
   silently apt-get update -y
@@ -959,9 +1024,19 @@ manifest_field() {
   tr -d '[:space:]' | sed -n "s/.*\"${key}\":\"\([^\"]*\)\".*/\1/p"
 }
 
+validate_manifest_component() {
+  local name=$1 tag=$2 commit=$3 url=$4 why=${5:-}
+  local ctx="channel manifest $url is invalid"
+  [[ -n "$why" ]] && ctx="$ctx ($why)"
+  [[ "$tag" =~ $TAG_REGEX ]] \
+    || die "$ctx: missing or malformed '$name' tag"
+  [[ "$commit" =~ $COMMIT_REGEX ]] \
+    || die "$ctx: missing or malformed '${name}_commit' (need a 40-hex commit pin)"
+}
+
 fetch_channel_manifest() {
   local url="$CHANNELS_BASE_URL/${CHANNEL}"
-  local body installer_tag installer_commit
+  local body installer_tag installer_commit summary
 
   task_start "fetching channel manifest for '$CHANNEL'"
   body="$(curl --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 60 -fsSL \
@@ -970,17 +1045,22 @@ fetch_channel_manifest() {
 
   AGENT_TAG="$(manifest_field agent <<<"$body")"
   AGENT_COMMIT="$(manifest_field agent_commit <<<"$body")"
+  validate_manifest_component agent "$AGENT_TAG" "$AGENT_COMMIT" "$url"
+
   installer_tag="$(manifest_field installer <<<"$body")"
   installer_commit="$(manifest_field installer_commit <<<"$body")"
-  [[ "$AGENT_TAG" =~ $TAG_REGEX ]] \
-    || die "channel manifest $url is invalid: missing or malformed 'agent' tag"
-  [[ "$installer_tag" =~ $TAG_REGEX ]] \
-    || die "channel manifest $url is invalid: missing or malformed 'installer' tag"
-  [[ "$AGENT_COMMIT" =~ $COMMIT_REGEX ]] \
-    || die "channel manifest $url is invalid: missing or malformed 'agent_commit' (need a 40-hex commit pin)"
-  [[ "$installer_commit" =~ $COMMIT_REGEX ]] \
-    || die "channel manifest $url is invalid: missing or malformed 'installer_commit' (need a 40-hex commit pin)"
-  task_ok "channel '$CHANNEL': agent $AGENT_TAG ($AGENT_COMMIT), installer $installer_tag ($installer_commit)"
+  validate_manifest_component installer "$installer_tag" "$installer_commit" "$url"
+
+  ONBOARDING_TAG="$(manifest_field onboarding <<<"$body")"
+  ONBOARDING_COMMIT="$(manifest_field onboarding_commit <<<"$body")"
+  summary="agent $AGENT_TAG ($AGENT_COMMIT), installer $installer_tag ($installer_commit)"
+  if onboarding_mode_active; then
+    validate_manifest_component onboarding "$ONBOARDING_TAG" "$ONBOARDING_COMMIT" "$url" \
+      "required for mass-onboarding hosts"
+    summary="$summary, onboarding $ONBOARDING_TAG ($ONBOARDING_COMMIT)"
+  fi
+
+  task_ok "channel '$CHANNEL': $summary"
 }
 
 tag_num() {
@@ -1188,8 +1268,191 @@ announce_registration_pending() {
   printf 'After that, the host will come online within a few seconds.\n\n'
 }
 
+onboarding_mode_active() {
+  [[ -n "$ONBOARDING_CONFIG" ]] && return 0
+  [[ -n "$INIT_TOKEN" ]] && return 1
+  [[ -f "$ONBOARDING_CONFIG_FILE" ]]
+}
+
+verify_onboarding_commit() {
+  local got
+  got="$(git -C "$ONBOARDING_DIR" rev-parse HEAD 2>/dev/null || true)"
+  [[ "$got" == "$ONBOARDING_COMMIT" ]]
+}
+
+fetch_onboarding_repo() {
+  local got
+  task_start "cloning onboarding daemon $ONBOARDING_TAG from $ONBOARDING_REPO"
+  rm -rf -- "$ONBOARDING_DIR"
+  silently git clone --depth 1 --branch "$ONBOARDING_TAG" "$ONBOARDING_REPO" "$ONBOARDING_DIR" \
+    || { rm -rf -- "$ONBOARDING_DIR"; die "could not clone onboarding daemon $ONBOARDING_TAG from $ONBOARDING_REPO"; }
+  if ! verify_onboarding_commit; then
+    got="$(git -C "$ONBOARDING_DIR" rev-parse HEAD 2>/dev/null || true)"
+    rm -rf -- "$ONBOARDING_DIR"
+    die "onboarding daemon $ONBOARDING_TAG resolved to ${got:-unknown} but manifest pins $ONBOARDING_COMMIT — refusing (the tag may have been moved)"
+  fi
+  [[ -f "$ONBOARDING_DIR/clore_onboarding.py" && -f "$ONBOARDING_DIR/uv.lock" ]] \
+    || die "onboarding daemon checkout is missing clore_onboarding.py or uv.lock"
+  ONBOARDING_DAEMON_CHANGED=1
+  task_ok "onboarding daemon $ONBOARDING_TAG (${ONBOARDING_COMMIT:0:12})"
+}
+
+sync_onboarding_repo() {
+  local got=""
+  if [[ -d "$ONBOARDING_DIR/.git" ]]; then
+    got="$(git -C "$ONBOARDING_DIR" rev-parse HEAD 2>/dev/null || true)"
+  fi
+  if [[ "$got" == "$ONBOARDING_COMMIT" && -f "$ONBOARDING_DIR/clore_onboarding.py" ]] \
+     && git -C "$ONBOARDING_DIR" diff --quiet HEAD 2>/dev/null; then
+    task_ok "onboarding daemon already at ${ONBOARDING_COMMIT:0:12}"
+    return 0
+  fi
+
+  if (( UPDATER_MODE )) && [[ -n "$got" ]] && rental_container_running; then
+    stop_spinner
+    warn "rental container active; deferring onboarding daemon update (updater retries next tick)"
+    exit 42
+  fi
+
+  fetch_onboarding_repo
+}
+
+install_onboarding_deps() {
+  task_start "syncing onboarding daemon dependencies from uv.lock"
+  (
+    cd "$ONBOARDING_DIR"
+    silently env UV_PYTHON_INSTALL_DIR="$UV_PYTHON_DIR" UV_PROJECT_ENVIRONMENT="$ONBOARDING_VENV_DIR" \
+      "$UV_BIN" sync --frozen --no-dev
+  ) || die "uv sync failed for the onboarding daemon"
+  task_ok "onboarding daemon dependencies synced"
+}
+
+require_agent_supporting_print_specs() {
+  (( $(tag_num "$AGENT_TAG") >= $(tag_num "$ONBOARDING_MIN_AGENT_TAG") )) \
+    || die "mass onboarding needs hosting agent $ONBOARDING_MIN_AGENT_TAG or newer for 'clore.sh --print-specs', but this channel pins $AGENT_TAG"
+}
+
+write_onboarding_config() {
+  task_start "writing $ONBOARDING_CONFIG_FILE"
+  install -m 0600 /dev/null "$ONBOARDING_CONFIG_FILE"
+  printf '%s' "$ONBOARDING_CONFIG" | silently "$ONBOARDING_VENV_DIR/bin/python" \
+    "$ONBOARDING_DIR/clore_onboarding.py" --write-linux-config-stdin \
+    || { rm -f -- "$ONBOARDING_CONFIG_FILE"; die "failed to materialize $ONBOARDING_CONFIG_FILE from the onboarding config"; }
+  [[ -f "$ONBOARDING_CONFIG_FILE" ]] \
+    || die "onboarding config materializer did not create $ONBOARDING_CONFIG_FILE"
+  chown 0:0 "$ONBOARDING_CONFIG_FILE"
+  chmod 0600 "$ONBOARDING_CONFIG_FILE"
+  task_ok "$ONBOARDING_CONFIG_FILE written (root-only)"
+}
+
+write_onboarding_unit() {
+  task_start "writing $ONBOARDING_UNIT"
+  write_atomic 0644 "$ONBOARDING_UNIT" <<EOF
+[Unit]
+Description=CLORE.AI mass-onboarding registration
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=$ONBOARDING_CONFIG_FILE
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+WorkingDirectory=$ONBOARDING_DIR
+ExecStart=$ONBOARDING_VENV_DIR/bin/python -u clore_onboarding.py --mode linux --exit-after-register
+ExecStartPost=-$ONBOARDING_CLEANUP_SCRIPT
+SuccessExitStatus=0 42
+TimeoutStartSec=1800
+EOF
+  write_atomic 0644 "$ONBOARDING_TIMER_UNIT" <<EOF
+[Unit]
+Description=CLORE.AI mass-onboarding registration retry
+ConditionPathExists=$ONBOARDING_CONFIG_FILE
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=15min
+RandomizedDelaySec=5min
+Unit=$ONBOARDING_SERVICE
+
+[Install]
+WantedBy=timers.target
+EOF
+  silently systemctl daemon-reload
+  task_ok "$ONBOARDING_UNIT + $ONBOARDING_TIMER_UNIT written and systemd reloaded"
+}
+
+write_onboarding_cleanup_script() {
+  task_start "writing $ONBOARDING_CLEANUP_SCRIPT"
+  write_atomic 0755 "$ONBOARDING_CLEANUP_SCRIPT" <<EOF
+#!/usr/bin/env bash
+[[ -f "$ONBOARDING_CONFIG_FILE" ]] && exit 0
+systemctl disable --now $ONBOARDING_TIMER >/dev/null 2>&1 || true
+rm -f -- "$ONBOARDING_UNIT" "$ONBOARDING_TIMER_UNIT"
+rm -rf -- "$ONBOARDING_DIR" "$ONBOARDING_VENV_DIR"
+systemctl daemon-reload >/dev/null 2>&1 || true
+rm -f -- "$ONBOARDING_CLEANUP_SCRIPT"
+exit 0
+EOF
+  task_ok "$ONBOARDING_CLEANUP_SCRIPT written"
+}
+
+enable_onboarding_service() {
+  task_start "enabling $ONBOARDING_TIMER"
+  silently systemctl enable "$ONBOARDING_TIMER"
+  silently systemctl start "$ONBOARDING_TIMER"
+  silently systemctl start --no-block "$ONBOARDING_SERVICE" || true
+  task_ok "$ONBOARDING_TIMER enabled, registration started"
+}
+
+phase_onboarding() {
+  onboarding_mode_active || return 0
+  require_agent_supporting_print_specs
+  sync_onboarding_repo
+  install_onboarding_deps
+  if [[ -n "$ONBOARDING_CONFIG" ]]; then
+    write_onboarding_config
+  fi
+  write_onboarding_cleanup_script
+  write_onboarding_unit
+  enable_onboarding_service
+}
+
+teardown_onboarding() {
+  [[ -f "$ONBOARDING_UNIT" || -f "$ONBOARDING_CONFIG_FILE" ]] || return 0
+  task_start "removing mass-onboarding daemon (switching to init-token registration)"
+  silently systemctl disable --now "$ONBOARDING_TIMER" || true
+  silently systemctl disable --now "$ONBOARDING_SERVICE" || true
+  rm -f -- "$ONBOARDING_UNIT" "$ONBOARDING_TIMER_UNIT" "$ONBOARDING_CONFIG_FILE" "$ONBOARDING_CLEANUP_SCRIPT"
+  rm -rf -- "$ONBOARDING_DIR" "$ONBOARDING_VENV_DIR"
+  silently systemctl daemon-reload || true
+  task_ok "mass-onboarding daemon disabled and config removed"
+}
+
+announce_onboarding_status() {
+  if [[ -f "$AUTH_FILE" ]]; then
+    printf '\n%sHosting agent is registered and running the latest version.%s\n\n' \
+      "$C_GREEN" "$C_RESET"
+    return
+  fi
+  printf '\n%sInstallation complete.%s\n' "$C_GREEN" "$C_RESET"
+  printf 'Mass-onboarding registration is in progress — this machine will register\n'
+  printf 'itself against your CLORE.AI account and appear in your dashboard\n'
+  printf 'automatically as %s%sLINUX_<machine-id>%s. No further action is needed.\n\n' \
+    "$C_BOLD" "$C_MAGENTA" "$C_RESET"
+  printf 'Follow progress with: %s%sjournalctl -u %s -f%s\n\n' \
+    "$C_BOLD" "$C_MAGENTA" "$ONBOARDING_SERVICE" "$C_RESET"
+}
+
 finalize_install() {
+  if onboarding_mode_active; then
+    restart_service
+    write_version_stamps
+    announce_onboarding_status
+    return
+  fi
   if [[ -n "$INIT_TOKEN" ]]; then
+    teardown_onboarding
     register_host
   fi
   restart_service
@@ -1207,6 +1470,7 @@ phase_preflight() {
   check_network
   check_disk_space
   validate_init_token
+  validate_onboarding_config
 }
 
 phase_systemd() {
@@ -1569,6 +1833,7 @@ phase_updater() {
 main() {
   parse_args "$@"
   readonly INIT_TOKEN
+  readonly ONBOARDING_CONFIG
   readonly UPDATER_MODE
   resolve_channel
   readonly CHANNEL

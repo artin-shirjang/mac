@@ -116,6 +116,23 @@ Everything else is global and shared with the rest of the system.
 | Writes the auto-update log                         | `/var/log/clore-update.log`                                                                    |
 | Writes the install log (mode 0600, rotated)       | `/var/log/clore-install.log` (previous run rotated to `clore-install.log.prev`)                |
 
+In mass-onboarding mode (`--onboarding-config`) it also:
+
+| Change                                            | Location                                                                                       |
+|---------------------------------------------------|------------------------------------------------------------------------------------------------|
+| Clones the pinned onboarding daemon (verified against the channel manifest's `onboarding_commit` pin) | `/opt/clore-hosting/onboarding/`                                                |
+| Creates a dedicated venv for the daemon           | `/opt/clore-hosting/.venv-onboarding`                                                          |
+| Writes the onboarding config (root-only, `0600`)  | `/opt/clore-hosting/onboarding.json`                                                           |
+| Writes + enables the registration unit and its retry timer | `/etc/systemd/system/clore-onboarding.service`, `/etc/systemd/system/clore-onboarding.timer` |
+| Writes the post-registration cleanup script       | `/opt/clore-hosting/onboarding-cleanup.sh`                                                     |
+
+**Everything in that table is temporary.** Registration runs once as a one-shot,
+retried by the timer while it cannot complete (for example while the account is
+at its server limit). As soon as the machine registers, the daemon removes the
+config and the cleanup script removes the units, the checkout, the venv and
+itself — leaving a host that is indistinguishable from one registered with an
+init token.
+
 On re-runs the installer also:
 
 - Re-checks the NVIDIA driver. The installer never touches the driver itself
@@ -130,6 +147,12 @@ On re-runs the installer also:
 - Reinstalls uv and the Python venv at `/opt/clore-hosting/.venv` if their
   pinned versions changed.
 - Restarts `clore-hosting.service` if a registration is already on disk.
+- On a mass-onboarding host that has not finished registering, preserves
+  `/opt/clore-hosting/onboarding.json` and the onboarding units, and never
+  re-registers with an init token — even when the auto-updater or a channel
+  switch re-runs the installer flag-less. Once registration has completed there
+  is no onboarding state left to preserve, and such a re-run is identical to one
+  on an init-token host.
 
 ## Update channels
 
@@ -185,6 +208,7 @@ Also available via `install.sh --help`:
 | Option | Description |
 |--------|-------------|
 | `--init-token <token>` | Register the host using the given 48-char token (from the [dashboard](https://clore.ai/my-servers)). Omit to register later via `clore.sh --init-token`. |
+| `--onboarding-config <b64>` | Mass-onboarding mode: install the self-registering onboarding daemon instead of a per-machine init token. Takes one base64 config blob (`{auth, mrl, autoprice}`). Mutually exclusive with `--init-token`. Generate the blob and command from the dashboard (**My servers → Add server → Mass onboarding**). |
 | `--channel <stable\|beta>` | Auto-update channel to track (default: `stable`). Legacy values `main`/`dev` are accepted as aliases. See [Update channels](#update-channels). |
 | `--updater` | Internal — passed by the auto-updater. If a rental container is active at restart time, the service restart and version stamps are skipped and the installer exits with code `42` (see [Exit codes](#exit-codes-for-automation-wrappers)). |
 | `-h, --help` | Show usage and exit. |
@@ -306,8 +330,17 @@ systemctl disable --now clore-update.timer
 rm -f /etc/systemd/system/clore-update.timer /etc/systemd/system/clore-update.service
 systemctl daemon-reload
 
+# 2b. Mass-onboarding hosts that never finished registering: remove the
+#     registration units (a registered host has already removed them itself)
+systemctl disable --now clore-onboarding.timer 2>/dev/null || true
+systemctl disable --now clore-onboarding.service 2>/dev/null || true
+rm -f /etc/systemd/system/clore-onboarding.service /etc/systemd/system/clore-onboarding.timer
+systemctl daemon-reload
+
 # 3. Remove the install directory (hosting agent, uv, venv, auth, scripts,
-#    check-update.sh, .channel, .agent-version, .installer-version)
+#    check-update.sh, .channel, .agent-version, .installer-version, and — on
+#    a host still mid-onboarding — onboarding/, .venv-onboarding/,
+#    onboarding.json and onboarding-cleanup.sh)
 rm -rf /opt/clore-hosting
 
 # 4. Remove the Docker network and the pre-pulled images
