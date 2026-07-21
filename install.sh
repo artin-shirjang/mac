@@ -83,7 +83,6 @@ readonly ONBOARDING_VENV_DIR="$CLORE_DIR/.venv-onboarding"
 readonly ONBOARDING_CLEANUP_SCRIPT="$CLORE_DIR/onboarding-cleanup.sh"
 readonly ONBOARDING_CONFIG_MAX_LEN=8192
 readonly ONBOARDING_CONFIG_REGEX='^[A-Za-z0-9+/=]+$'
-readonly ONBOARDING_MIN_AGENT_TAG=v23
 
 NETWORK_PROBES=(
   "Docker apt repo|https://download.docker.com/linux/ubuntu/gpg"
@@ -1327,11 +1326,6 @@ install_onboarding_deps() {
   task_ok "onboarding daemon dependencies synced"
 }
 
-require_agent_supporting_print_specs() {
-  (( $(tag_num "$AGENT_TAG") >= $(tag_num "$ONBOARDING_MIN_AGENT_TAG") )) \
-    || die "mass onboarding needs hosting agent $ONBOARDING_MIN_AGENT_TAG or newer for 'clore.sh --print-specs', but this channel pins $AGENT_TAG"
-}
-
 write_onboarding_config() {
   task_start "writing $ONBOARDING_CONFIG_FILE"
   install -m 0600 /dev/null "$ONBOARDING_CONFIG_FILE"
@@ -1407,7 +1401,6 @@ enable_onboarding_service() {
 
 phase_onboarding() {
   onboarding_mode_active || return 0
-  require_agent_supporting_print_specs
   sync_onboarding_repo
   install_onboarding_deps
   if [[ -n "$ONBOARDING_CONFIG" ]]; then
