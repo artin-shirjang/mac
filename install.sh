@@ -83,6 +83,8 @@ readonly ONBOARDING_VENV_DIR="$CLORE_DIR/.venv-onboarding"
 readonly ONBOARDING_CLEANUP_SCRIPT="$CLORE_DIR/onboarding-cleanup.sh"
 readonly ONBOARDING_CONFIG_MAX_LEN=8192
 readonly ONBOARDING_CONFIG_REGEX='^[A-Za-z0-9+/=]+$'
+readonly ONBOARDING_COLOR_SINK=/run/clore-onboarding.out
+readonly ONBOARDING_WATCH_CAP_S=180
 
 NETWORK_PROBES=(
   "Docker apt repo|https://download.docker.com/linux/ubuntu/gpg"
@@ -1352,6 +1354,7 @@ ConditionPathExists=$ONBOARDING_CONFIG_FILE
 Type=oneshot
 User=root
 UMask=0077
+Environment=CLORE_ONBOARDING_COLOR_SINK=$ONBOARDING_COLOR_SINK
 WorkingDirectory=$ONBOARDING_DIR
 ExecStart=$ONBOARDING_VENV_DIR/bin/python -u clore_onboarding.py --mode linux --exit-after-register
 ExecStartPost=-$ONBOARDING_CLEANUP_SCRIPT
@@ -1384,6 +1387,7 @@ write_onboarding_cleanup_script() {
 systemctl disable --now $ONBOARDING_TIMER >/dev/null 2>&1 || true
 rm -f -- "$ONBOARDING_UNIT" "$ONBOARDING_TIMER_UNIT"
 rm -rf -- "$ONBOARDING_DIR" "$ONBOARDING_VENV_DIR"
+rm -f -- "$ONBOARDING_COLOR_SINK"
 systemctl daemon-reload >/dev/null 2>&1 || true
 rm -f -- "$ONBOARDING_CLEANUP_SCRIPT"
 exit 0
@@ -1392,11 +1396,9 @@ EOF
 }
 
 enable_onboarding_service() {
-  task_start "enabling $ONBOARDING_TIMER"
+  task_start "enabling $ONBOARDING_TIMER at boot"
   silently systemctl enable "$ONBOARDING_TIMER"
-  silently systemctl start "$ONBOARDING_TIMER"
-  silently systemctl start --no-block "$ONBOARDING_SERVICE" || true
-  task_ok "$ONBOARDING_TIMER enabled, registration started"
+  task_ok "$ONBOARDING_TIMER enabled"
 }
 
 phase_onboarding() {
@@ -1429,19 +1431,38 @@ announce_onboarding_status() {
     return
   fi
   printf '\n%sInstallation complete.%s\n' "$C_GREEN" "$C_RESET"
-  printf 'Mass-onboarding registration is in progress — this machine will register\n'
-  printf 'itself against your CLORE.AI account and appear in your dashboard\n'
-  printf 'automatically as %s%sLINUX_<machine-id>%s. No further action is needed.\n\n' \
-    "$C_BOLD" "$C_MAGENTA" "$C_RESET"
-  printf 'Follow progress with: %s%sjournalctl -u %s -f%s\n\n' \
-    "$C_BOLD" "$C_MAGENTA" "$ONBOARDING_SERVICE" "$C_RESET"
+  printf 'Mass-onboarding registration is running in the background — this machine\n'
+  printf 'will register against your CLORE.AI account and appear in your dashboard\n'
+  printf 'automatically as %sLINUX_<machine-id>%s. No further action is needed.\n\n' \
+    "$C_BOLD" "$C_RESET"
+}
+
+watch_onboarding_registration() {
+  stop_spinner
+  tail -n +1 -F "$ONBOARDING_COLOR_SINK" >&3 2>/dev/null &
+  local tail_pid=$!
+  timeout "$ONBOARDING_WATCH_CAP_S" systemctl start "$ONBOARDING_SERVICE" >>"$LOG_FILE" 2>&1 || true
+  sleep 1
+  kill "$tail_pid" 2>/dev/null || true
+  wait "$tail_pid" 2>/dev/null || true
+}
+
+run_onboarding_registration() {
+  if [[ -t 3 ]]; then
+    watch_onboarding_registration
+  else
+    silently systemctl start --no-block "$ONBOARDING_SERVICE" || true
+  fi
+  silently systemctl start "$ONBOARDING_TIMER" || true
+  [[ -f "$AUTH_FILE" ]] && return
+  announce_onboarding_status
 }
 
 finalize_install() {
   if onboarding_mode_active; then
     restart_service
     write_version_stamps
-    announce_onboarding_status
+    run_onboarding_registration
     return
   fi
   if [[ -n "$INIT_TOKEN" ]]; then
