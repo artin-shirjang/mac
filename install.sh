@@ -1262,11 +1262,12 @@ EOF
 }
 
 announce_registration_pending() {
-  printf '\n%sInstallation complete.%s\n' "$C_GREEN" "$C_RESET"
-  printf 'The hosting agent is running and waiting for an init token.\n'
-  printf 'Generate one at %shttps://clore.ai/my-servers/%s (click "Add new server"), then run:\n\n' "$C_CYAN" "$C_RESET"
-  printf '  %s%s%s/clore.sh --init-token <token>%s\n\n' "$C_BOLD" "$C_MAGENTA" "$CLORE_DIR" "$C_RESET"
-  printf 'After that, the host will come online within a few seconds.\n\n'
+  printf '\n%sInstallation complete.%s\n\n' "$C_GREEN" "$C_RESET"
+  printf '  %s%sNext steps%s\n' "$C_BOLD" "$C_GREEN" "$C_RESET"
+  printf '    The hosting agent is waiting for an init token. Generate one at\n'
+  printf '    %s%shttps://clore.ai/my-servers%s (click "Add new server"), then run:\n\n' "$C_BOLD" "$C_MAGENTA" "$C_RESET"
+  printf '      %s%s%s/clore.sh --init-token <token>%s\n\n' "$C_BOLD" "$C_MAGENTA" "$CLORE_DIR" "$C_RESET"
+  printf '    The host comes online within a few seconds.\n\n'
 }
 
 onboarding_mode_active() {
