@@ -160,7 +160,7 @@ INSTALL_PHASES=(
   "Finalising installation:finalize_install"
 )
 readonly INSTALL_PHASES
-readonly TOTAL_STEPS=${#INSTALL_PHASES[@]}
+TOTAL_STEPS=${#INSTALL_PHASES[@]}
 
 clear_term_line() {
   { printf '\r\033[K' >&3; } 2>/dev/null || true
@@ -1859,7 +1859,17 @@ main() {
   dump_versions "start"
 
   local entry desc fn
+  local -a active_phases=()
   for entry in "${INSTALL_PHASES[@]}"; do
+    fn="${entry#*:}"
+    if [[ "$fn" == phase_onboarding ]] && ! onboarding_mode_active; then
+      continue
+    fi
+    active_phases+=("$entry")
+  done
+  TOTAL_STEPS=${#active_phases[@]}
+
+  for entry in "${active_phases[@]}"; do
     desc="${entry%%:*}"
     fn="${entry#*:}"
     step "$desc"
