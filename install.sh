@@ -1454,15 +1454,14 @@ run_onboarding_registration() {
     silently systemctl start --no-block "$ONBOARDING_SERVICE" || true
   fi
   silently systemctl start "$ONBOARDING_TIMER" || true
-  [[ -f "$AUTH_FILE" ]] && return
-  announce_onboarding_status
 }
 
 finalize_install() {
   if onboarding_mode_active; then
+    run_onboarding_registration
     restart_service
     write_version_stamps
-    run_onboarding_registration
+    announce_onboarding_status
     return
   fi
   if [[ -n "$INIT_TOKEN" ]]; then
