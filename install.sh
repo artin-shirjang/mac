@@ -1475,9 +1475,9 @@ run_onboarding_registration() {
 
 finalize_install() {
   if onboarding_mode_active; then
-    run_onboarding_registration
     restart_service
     write_version_stamps
+    run_onboarding_registration
     announce_onboarding_status
     return
   fi
