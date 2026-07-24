@@ -55,7 +55,7 @@ readonly NVIDIA_LIST=/etc/apt/sources.list.d/nvidia-container-toolkit.list
 readonly SYSTEMD_SERVICE=clore-hosting.service
 readonly SYSTEMD_UNIT="/etc/systemd/system/$SYSTEMD_SERVICE"
 
-readonly INSTALLER_VERSION=v2
+readonly INSTALLER_VERSION=v4
 readonly INSTALLER_REPO=https://gitlab.com/cloreai-public/hosting-agent-installer
 readonly CHANNELS_BASE_URL=https://api.clore.ai/channels
 readonly CHANNEL_FILE="$CLORE_DIR/.channel"
@@ -85,6 +85,8 @@ readonly ONBOARDING_CONFIG_MAX_LEN=8192
 readonly ONBOARDING_CONFIG_REGEX='^[A-Za-z0-9+/=]+$'
 readonly ONBOARDING_COLOR_SINK=/run/clore-onboarding.out
 readonly ONBOARDING_WATCH_CAP_S=180
+readonly ONBOARDING_PENDING_FILE="$CLORE_DIR/.onboarding-pending"
+readonly HIVE_WALLET_CONF=/hive-config/wallet.conf
 
 NETWORK_PROBES=(
   "Docker apt repo|https://download.docker.com/linux/ubuntu/gpg"
@@ -264,11 +266,12 @@ Options:
   --init-token <token>        Register the host using the given 48-char token.
   --onboarding-config <b64>   Mass-onboarding mode: install the self-registering
                               onboarding daemon instead of registering a single
-                              init token. Takes one base64 config blob
-                              ({auth, mrl, autoprice}); the daemon registers this
-                              machine against your account automatically. Mutually
+                              init token. The daemon registers this machine
+                              against your account automatically. Mutually
                               exclusive with --init-token. See "Mass onboarding
-                              (Ubuntu)" in the README for how to build the blob.
+                              (Ubuntu)" in the README for the blob. On HiveOS no
+                              flag is needed: the daemon is installed automatically
+                              and reads its config from the flightsheet.
   --channel <stable|beta>     Auto-update channel to track (default: stable).
                               Legacy values main/dev are accepted as aliases
                               for stable/beta.
@@ -1270,10 +1273,15 @@ announce_registration_pending() {
   printf '    The host comes online within a few seconds.\n\n'
 }
 
+is_hiveos() {
+  [[ -d /hive-config ]]
+}
+
 onboarding_mode_active() {
   [[ -n "$ONBOARDING_CONFIG" ]] && return 0
   [[ -n "$INIT_TOKEN" ]] && return 1
-  [[ -f "$ONBOARDING_CONFIG_FILE" ]]
+  [[ -f "$ONBOARDING_CONFIG_FILE" ]] && return 0
+  is_hiveos && [[ ! -f "$AUTH_FILE" ]]
 }
 
 verify_onboarding_commit() {
@@ -1346,10 +1354,11 @@ write_onboarding_unit() {
   task_start "writing $ONBOARDING_UNIT"
   write_atomic 0644 "$ONBOARDING_UNIT" <<EOF
 [Unit]
-Description=CLORE.AI mass-onboarding registration
+Description=CLORE.AI onboarding registration
 Wants=network-online.target
 After=network-online.target
-ConditionPathExists=$ONBOARDING_CONFIG_FILE
+ConditionPathExists=|$ONBOARDING_CONFIG_FILE
+ConditionPathExists=|$HIVE_WALLET_CONF
 
 [Service]
 Type=oneshot
@@ -1357,15 +1366,16 @@ User=root
 UMask=0077
 Environment=CLORE_ONBOARDING_COLOR_SINK=$ONBOARDING_COLOR_SINK
 WorkingDirectory=$ONBOARDING_DIR
-ExecStart=$ONBOARDING_VENV_DIR/bin/python -u clore_onboarding.py --mode linux --exit-after-register
+ExecStart=$ONBOARDING_VENV_DIR/bin/python -u clore_onboarding.py --exit-after-register
 ExecStartPost=-$ONBOARDING_CLEANUP_SCRIPT
 SuccessExitStatus=0 42
 TimeoutStartSec=1800
 EOF
   write_atomic 0644 "$ONBOARDING_TIMER_UNIT" <<EOF
 [Unit]
-Description=CLORE.AI mass-onboarding registration retry
-ConditionPathExists=$ONBOARDING_CONFIG_FILE
+Description=CLORE.AI onboarding registration retry
+ConditionPathExists=|$ONBOARDING_CONFIG_FILE
+ConditionPathExists=|$HIVE_WALLET_CONF
 
 [Timer]
 OnBootSec=1min
@@ -1384,7 +1394,7 @@ write_onboarding_cleanup_script() {
   task_start "writing $ONBOARDING_CLEANUP_SCRIPT"
   write_atomic 0755 "$ONBOARDING_CLEANUP_SCRIPT" <<EOF
 #!/usr/bin/env bash
-[[ -f "$ONBOARDING_CONFIG_FILE" ]] && exit 0
+[[ -f "$ONBOARDING_PENDING_FILE" ]] && exit 0
 systemctl disable --now $ONBOARDING_TIMER >/dev/null 2>&1 || true
 rm -f -- "$ONBOARDING_UNIT" "$ONBOARDING_TIMER_UNIT"
 rm -rf -- "$ONBOARDING_DIR" "$ONBOARDING_VENV_DIR"
@@ -1415,11 +1425,11 @@ phase_onboarding() {
 }
 
 teardown_onboarding() {
-  [[ -f "$ONBOARDING_UNIT" || -f "$ONBOARDING_CONFIG_FILE" ]] || return 0
+  [[ -f "$ONBOARDING_UNIT" || -f "$ONBOARDING_CONFIG_FILE" || -f "$ONBOARDING_PENDING_FILE" ]] || return 0
   task_start "removing mass-onboarding daemon (switching to init-token registration)"
   silently systemctl disable --now "$ONBOARDING_TIMER" || true
   silently systemctl disable --now "$ONBOARDING_SERVICE" || true
-  rm -f -- "$ONBOARDING_UNIT" "$ONBOARDING_TIMER_UNIT" "$ONBOARDING_CONFIG_FILE" "$ONBOARDING_CLEANUP_SCRIPT"
+  rm -f -- "$ONBOARDING_UNIT" "$ONBOARDING_TIMER_UNIT" "$ONBOARDING_CONFIG_FILE" "$ONBOARDING_CLEANUP_SCRIPT" "$ONBOARDING_PENDING_FILE"
   rm -rf -- "$ONBOARDING_DIR" "$ONBOARDING_VENV_DIR"
   silently systemctl daemon-reload || true
   task_ok "mass-onboarding daemon disabled and config removed"
@@ -1432,6 +1442,12 @@ announce_onboarding_status() {
     return
   fi
   printf '\n%sInstallation complete.%s\n' "$C_GREEN" "$C_RESET"
+  if is_hiveos; then
+    printf 'Onboarding registration is running in the background — this machine will\n'
+    printf 'register against your CLORE.AI account from the flightsheet configuration\n'
+    printf 'automatically. No further action is needed.\n\n'
+    return
+  fi
   printf 'Mass-onboarding registration is running in the background — this machine\n'
   printf 'will register against your CLORE.AI account and appear in your dashboard\n'
   printf 'automatically as %sLINUX_<machine-id>%s. No further action is needed.\n\n' \

@@ -116,6 +116,15 @@ Everything else is global and shared with the rest of the system.
 | Writes the auto-update log                         | `/var/log/clore-update.log`                                                                    |
 | Writes the install log (mode 0600, rotated)       | `/var/log/clore-install.log` (previous run rotated to `clore-install.log.prev`)                |
 
+Beyond the installer, the **hosting agent** may make one more on-disk change at
+runtime: on a supported box with enough free space it migrates Docker onto a
+dedicated XFS partition backed by a loopback image. It creates
+`/opt/clore-hosting/data.img`, adds an `/etc/fstab` entry
+(`/opt/clore-hosting/data.img /var/lib/docker xfs loop,pquota 0 0`), and mounts
+it at `/var/lib/docker`. This is part of the on-disk footprint even though the
+installer itself doesn't write it — and it's why the [uninstall](#uninstalling)
+must unmount and strip that fstab line *before* removing `/opt/clore-hosting`.
+
 In mass-onboarding mode (`--onboarding-config`) it also:
 
 | Change                                            | Location                                                                                       |
@@ -208,7 +217,7 @@ Also available via `install.sh --help`:
 | Option | Description |
 |--------|-------------|
 | `--init-token <token>` | Register the host using the given 48-char token (from the [dashboard](https://clore.ai/my-servers)). Omit to register later via `clore.sh --init-token`. |
-| `--onboarding-config <b64>` | Mass-onboarding mode: install the self-registering onboarding daemon instead of a per-machine init token. Takes one base64 config blob (`{auth, mrl, autoprice}`). Mutually exclusive with `--init-token`. Generate the blob and command from the dashboard (**My servers → Add server → Mass onboarding**). |
+| `--onboarding-config <b64>` | Mass-onboarding mode: install the self-registering onboarding daemon instead of a per-machine init token. Mutually exclusive with `--init-token`. Generate the blob and command from the dashboard (**My servers → Add server → Mass onboarding**). |
 | `--channel <stable\|beta>` | Auto-update channel to track (default: `stable`). Legacy values `main`/`dev` are accepted as aliases. See [Update channels](#update-channels). |
 | `--updater` | Internal — passed by the auto-updater. If a rental container is active at restart time, the service restart and version stamps are skipped and the installer exits with code `42` (see [Exit codes](#exit-codes-for-automation-wrappers)). |
 | `-h, --help` | Show usage and exit. |
@@ -337,20 +346,31 @@ systemctl disable --now clore-onboarding.service 2>/dev/null || true
 rm -f /etc/systemd/system/clore-onboarding.service /etc/systemd/system/clore-onboarding.timer
 systemctl daemon-reload
 
-# 3. Remove the install directory (hosting agent, uv, venv, auth, scripts,
+# 3. If the agent migrated Docker to its XFS loopback image, undo that FIRST.
+#    Removing /opt/clore-hosting deletes the backing data.img while /etc/fstab
+#    still references it — the next boot then drops to emergency mode on
+#    "failed to mount /var/lib/docker".
+if grep -q '/opt/clore-hosting/data.img' /etc/fstab; then
+  systemctl stop docker
+  umount /var/lib/docker 2>/dev/null || true
+  sed -i '\#/opt/clore-hosting/data.img#d' /etc/fstab
+  systemctl daemon-reload
+fi
+
+# 4. Remove the install directory (hosting agent, uv, venv, auth, scripts,
 #    check-update.sh, .channel, .agent-version, .installer-version, and — on
 #    a host still mid-onboarding — onboarding/, .venv-onboarding/,
 #    onboarding.json and onboarding-cleanup.sh)
 rm -rf /opt/clore-hosting
 
-# 4. Remove the Docker network and the pre-pulled images
+# 5. Remove the Docker network and the pre-pulled images
 docker network rm clore-br0
 docker rmi cloreai/jupyter:ubuntu24.04-v2 cloreai/openvpn-proxy:0.1
 
-# 5. Re-enable sleep targets (only if you actually want them back)
+# 6. Re-enable sleep targets (only if you actually want them back)
 systemctl unmask sleep.target suspend.target hibernate.target hybrid-sleep.target
 
-# 6. Drop the install + update logs (current + rotated previous run)
+# 7. Drop the install + update logs (current + rotated previous run)
 rm -f /var/log/clore-install.log /var/log/clore-install.log.prev /var/log/clore-update.log /var/log/clore-update.log.prev
 ```
 
