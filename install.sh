@@ -732,7 +732,7 @@ install_base_packages() {
   task_ok "apt cache refreshed"
 
   task_start "installing base packages (ca-certificates, curl, gnupg, git, pciutils)"
-  silently apt-get install -y \
+  silently apt-get install -y --allow-downgrades \
     ca-certificates curl gnupg git pciutils
   task_ok "base packages installed"
 }
