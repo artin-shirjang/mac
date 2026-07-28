@@ -126,7 +126,6 @@ fi
 
 INIT_TOKEN=""
 ONBOARDING_CONFIG=""
-ONBOARDING_DAEMON_CHANGED=0
 CHANNEL=""
 CHANNEL_FLAG=""
 CHANNEL_PREVIOUS=""
@@ -272,13 +271,12 @@ Options:
                               onboarding daemon instead of registering a single
                               init token. The daemon registers this machine
                               against your account automatically. Mutually
-                              exclusive with --init-token. See "Mass onboarding
-                              (Ubuntu)" in the README for the blob. On HiveOS no
-                              flag is needed: the daemon is installed automatically
-                              and reads its config from the flightsheet.
+                              exclusive with --init-token. Generate the blob in
+                              the dashboard (My servers → Add server → Mass
+                              onboarding). On HiveOS no flag is needed: the
+                              daemon is installed automatically and reads its
+                              config from the flightsheet.
   --channel <stable|beta>     Auto-update channel to track (default: stable).
-                              Legacy values main/dev are accepted as aliases
-                              for stable/beta.
   --updater                   Internal flag used by the auto-updater: if a
                               rental container is active at restart time, the
                               service restart and version stamps are skipped
@@ -1266,7 +1264,6 @@ fetch_onboarding_repo() {
   fi
   [[ -f "$ONBOARDING_DIR/clore_onboarding.py" && -f "$ONBOARDING_DIR/uv.lock" ]] \
     || die "onboarding daemon checkout is missing clore_onboarding.py or uv.lock"
-  ONBOARDING_DAEMON_CHANGED=1
   task_ok "onboarding daemon $ONBOARDING_TAG (${ONBOARDING_COMMIT:0:12})"
 }
 
@@ -1455,8 +1452,8 @@ write_atomic() {
 
 normalize_channel() {
   case "$1" in
-    stable|main) printf 'stable' ;;
-    beta|dev)    printf 'beta' ;;
+    stable) printf 'stable' ;;
+    beta)   printf 'beta' ;;
     *) return 1 ;;
   esac
 }
@@ -1538,9 +1535,9 @@ read_channel() {
     channel="${channel//[[:space:]]/}"
   fi
   case "$channel" in
-    stable|main) printf 'stable' ;;
-    beta|dev)    printf 'beta' ;;
-    *)           printf 'stable' ;;
+    stable) printf 'stable' ;;
+    beta)   printf 'beta' ;;
+    *)      printf 'stable' ;;
   esac
 }
 
@@ -1657,8 +1654,8 @@ sync_agent_repo() {
 install_agent_file() {
   local mode=$1 src=$2 dst=$3
   if [[ ! -f "$src" || -L "$src" ]]; then
-    log "agent checkout is missing $src; keeping the installed $dst"
-    return 0
+    log "agent checkout is missing $src"
+    return 1
   fi
   if cmp -s "$src" "$dst"; then
     return 0
@@ -1673,7 +1670,7 @@ install_agent_file() {
 sync_agent_units() {
   local unit_src="$HOSTING_DIR/systemd/clore-hosting.service"
   local reload_needed=0 failed=0
-  if [[ -f "$unit_src" ]] && ! cmp -s "$unit_src" "$SYSTEMD_UNIT"; then
+  if [[ -f "$unit_src" && ! -L "$unit_src" ]] && ! cmp -s "$unit_src" "$SYSTEMD_UNIT"; then
     reload_needed=1
   fi
   if ! install_agent_file 0755 "$HOSTING_DIR/bin/clore.sh" "$CLORE_DIR/clore.sh"; then

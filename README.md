@@ -171,10 +171,6 @@ On re-runs the installer also:
 - **`stable`** (default) — the stable channel. A plain install uses this.
 - **`beta`** — the beta channel, a few releases ahead of `stable`.
 
-The legacy channel names `main` and `dev` are still accepted (both as
-`--channel` values and in an existing `.channel` file) and are normalized to
-`stable` and `beta`.
-
 Once installed, the host keeps itself up to date — you never need to re-run
 anything by hand. A systemd timer (`clore-update.timer` — first check 3 minutes
 after boot, then every 30 minutes) asks the CLORE.AI platform for the channel's
@@ -218,7 +214,7 @@ Also available via `install.sh --help`:
 |--------|-------------|
 | `--init-token <token>` | Register the host using the given 48-char token (from the [dashboard](https://clore.ai/my-servers)). Omit to register later via `clore.sh --init-token`. |
 | `--onboarding-config <b64>` | Mass-onboarding mode: install the self-registering onboarding daemon instead of a per-machine init token. Mutually exclusive with `--init-token`. Generate the blob and command from the dashboard (**My servers → Add server → Mass onboarding**). |
-| `--channel <stable\|beta>` | Auto-update channel to track (default: `stable`). Legacy values `main`/`dev` are accepted as aliases. See [Update channels](#update-channels). |
+| `--channel <stable\|beta>` | Auto-update channel to track (default: `stable`). See [Update channels](#update-channels). |
 | `--updater` | Internal — passed by the auto-updater. If a rental container is active at restart time, the service restart and version stamps are skipped and the installer exits with code `42` (see [Exit codes](#exit-codes-for-automation-wrappers)). |
 | `-h, --help` | Show usage and exit. |
 
@@ -241,7 +237,8 @@ show up as **Running** in your dashboard.
 bash <(curl -s https://gitlab.com/cloreai-public/hosting-agent-installer/-/raw/main/install.sh)
 ```
 
-When the installer finishes you'll see `INSTALLATION COMPLETE` followed by:
+When the installer finishes you'll see `Installation complete.` followed by a
+**Next steps** block with the command to run:
 
 ```
 /opt/clore-hosting/clore.sh --init-token <token>
