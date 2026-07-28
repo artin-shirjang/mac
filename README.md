@@ -106,8 +106,8 @@ Everything else is global and shared with the rest of the system.
 | Installs Python 3.13 + creates venv via uv        | `/opt/clore-hosting/.uv-python/`, `/opt/clore-hosting/.venv/`                                  |
 | Clones the hosting agent                          | `/opt/clore-hosting/hosting/`                                                                  |
 | Installs the agent's deps from `uv.lock`          | inside the venv via `uv sync --frozen --no-dev`                                                |
-| Writes launcher scripts                           | `/opt/clore-hosting/clore.sh`, `/opt/clore-hosting/service.sh`                                 |
-| Writes the systemd unit                           | `/etc/systemd/system/clore-hosting.service`                                                    |
+| Installs the launcher script from the pinned agent checkout | `/opt/clore-hosting/clore.sh` (the legacy `service.sh` wrapper is removed on upgrade) |
+| Installs the systemd unit from the pinned agent checkout | `/etc/systemd/system/clore-hosting.service`                                              |
 | Masks sleep / suspend / hibernate targets         | `sleep.target`, `suspend.target`, `hibernate.target`, `hybrid-sleep.target`                    |
 | Writes the auto-update check script                | `/opt/clore-hosting/check-update.sh`                                                           |
 | Writes + enables the auto-update service and timer (3 min after boot, then every 30 min) | `/etc/systemd/system/clore-update.service`, `/etc/systemd/system/clore-update.timer` |
@@ -132,8 +132,8 @@ In mass-onboarding mode (`--onboarding-config`) it also:
 | Clones the pinned onboarding daemon (verified against the channel manifest's `onboarding_commit` pin) | `/opt/clore-hosting/onboarding/`                                                |
 | Creates a dedicated venv for the daemon           | `/opt/clore-hosting/.venv-onboarding`                                                          |
 | Writes the onboarding config (root-only, `0600`)  | `/opt/clore-hosting/onboarding.json`                                                           |
-| Writes + enables the registration unit and its retry timer | `/etc/systemd/system/clore-onboarding.service`, `/etc/systemd/system/clore-onboarding.timer` |
-| Writes the post-registration cleanup script       | `/opt/clore-hosting/onboarding-cleanup.sh`                                                     |
+| Installs + enables the registration unit and its retry timer from the pinned onboarding checkout | `/etc/systemd/system/clore-onboarding.service`, `/etc/systemd/system/clore-onboarding.timer` |
+| Installs the post-registration cleanup script from the pinned onboarding checkout | `/opt/clore-hosting/onboarding-cleanup.sh`                      |
 
 **Everything in that table is temporary.** Registration runs once as a one-shot,
 retried by the timer while it cannot complete (for example while the account is

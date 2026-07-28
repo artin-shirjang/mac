@@ -54,8 +54,10 @@ readonly NVIDIA_LIST=/etc/apt/sources.list.d/nvidia-container-toolkit.list
 
 readonly SYSTEMD_SERVICE=clore-hosting.service
 readonly SYSTEMD_UNIT="/etc/systemd/system/$SYSTEMD_SERVICE"
+readonly AGENT_UNIT_SRC="$CLORE_DIR/hosting/systemd/clore-hosting.service"
+readonly AGENT_CLORE_SH_SRC="$CLORE_DIR/hosting/bin/clore.sh"
 
-readonly INSTALLER_VERSION=v4
+readonly INSTALLER_VERSION=v5
 readonly INSTALLER_REPO=https://gitlab.com/cloreai-public/hosting-agent-installer
 readonly CHANNELS_BASE_URL=https://api.clore.ai/channels
 readonly CHANNEL_FILE="$CLORE_DIR/.channel"
@@ -77,16 +79,18 @@ readonly ONBOARDING_DIR="$CLORE_DIR/onboarding"
 readonly ONBOARDING_CONFIG_FILE="$CLORE_DIR/onboarding.json"
 readonly ONBOARDING_SERVICE=clore-onboarding.service
 readonly ONBOARDING_UNIT="/etc/systemd/system/$ONBOARDING_SERVICE"
+readonly ONBOARDING_UNIT_SRC="$ONBOARDING_DIR/systemd/clore-onboarding.service"
 readonly ONBOARDING_TIMER=clore-onboarding.timer
 readonly ONBOARDING_TIMER_UNIT="/etc/systemd/system/$ONBOARDING_TIMER"
+readonly ONBOARDING_TIMER_SRC="$ONBOARDING_DIR/systemd/clore-onboarding.timer"
 readonly ONBOARDING_VENV_DIR="$CLORE_DIR/.venv-onboarding"
 readonly ONBOARDING_CLEANUP_SCRIPT="$CLORE_DIR/onboarding-cleanup.sh"
+readonly ONBOARDING_CLEANUP_SRC="$ONBOARDING_DIR/bin/onboarding-cleanup.sh"
 readonly ONBOARDING_CONFIG_MAX_LEN=8192
 readonly ONBOARDING_CONFIG_REGEX='^[A-Za-z0-9+/=]+$'
 readonly ONBOARDING_COLOR_SINK=/run/clore-onboarding.out
 readonly ONBOARDING_WATCH_CAP_S=180
 readonly ONBOARDING_PENDING_FILE="$CLORE_DIR/.onboarding-pending"
-readonly HIVE_WALLET_CONF=/hive-config/wallet.conf
 
 NETWORK_PROBES=(
   "Docker apt repo|https://download.docker.com/linux/ubuntu/gpg"
@@ -1133,65 +1137,24 @@ install_python_deps() {
   task_ok "Python dependencies synced"
 }
 
-write_clore_sh() {
+require_repo_owned_units() {
+  local src
+  for src in "$AGENT_CLORE_SH_SRC" "$AGENT_UNIT_SRC"; do
+    [[ -f "$src" && ! -L "$src" ]] \
+      || die "agent tag $AGENT_TAG predates repo-owned units; check channel manifest pairing"
+  done
+}
+
+install_clore_sh() {
   local target="$CLORE_DIR/clore.sh"
   task_start "writing $target"
-  cat > "$target" <<'EOT'
-#!/usr/bin/env bash
-set -Eeuo pipefail
-shopt -s inherit_errexit
-IFS=$'\n\t'
-umask 0022
-
-cd /opt/clore-hosting/hosting || exit 1
-exec /opt/clore-hosting/.venv/bin/python -u hosting.py "$@"
-EOT
-  chmod +x "$target"
+  install -m 0755 -- "$AGENT_CLORE_SH_SRC" "$target"
   task_ok "$target written"
 }
 
-write_service_sh() {
-  local target="$CLORE_DIR/service.sh"
-  task_start "writing $target"
-  cat > "$target" <<'EOT'
-#!/usr/bin/env bash
-set -Eeuo pipefail
-shopt -s inherit_errexit
-IFS=$'\n\t'
-umask 0022
-
-cd /opt/clore-hosting/hosting || exit 1
-
-while true; do
-  if [[ -f /opt/clore-hosting/client/auth ]]; then
-    /opt/clore-hosting/.venv/bin/python hosting.py --service || true
-  fi
-  sleep 5
-done
-EOT
-  chmod +x "$target"
-  task_ok "$target written"
-}
-
-write_systemd_unit() {
+install_systemd_unit() {
   task_start "writing $SYSTEMD_UNIT"
-  cat > "$SYSTEMD_UNIT" <<'EOT'
-[Unit]
-Description=CLORE.AI hosting agent
-Wants=network-online.target docker.service
-After=network-online.target docker.service
-
-[Service]
-User=root
-ExecStart=/opt/clore-hosting/service.sh
-Restart=always
-RestartSec=10
-TimeoutStopSec=30
-KillMode=mixed
-
-[Install]
-WantedBy=multi-user.target
-EOT
+  install -m 0644 -- "$AGENT_UNIT_SRC" "$SYSTEMD_UNIT"
   silently systemctl daemon-reload
   task_ok "$SYSTEMD_UNIT written and systemd reloaded"
 }
@@ -1350,59 +1313,25 @@ write_onboarding_config() {
   task_ok "$ONBOARDING_CONFIG_FILE written (root-only)"
 }
 
-write_onboarding_unit() {
+require_onboarding_owned_units() {
+  local src
+  for src in "$ONBOARDING_CLEANUP_SRC" "$ONBOARDING_UNIT_SRC" "$ONBOARDING_TIMER_SRC"; do
+    [[ -f "$src" && ! -L "$src" ]] \
+      || die "onboarding tag $ONBOARDING_TAG predates repo-owned units; check channel manifest pairing"
+  done
+}
+
+install_onboarding_unit() {
   task_start "writing $ONBOARDING_UNIT"
-  write_atomic 0644 "$ONBOARDING_UNIT" <<EOF
-[Unit]
-Description=CLORE.AI onboarding registration
-Wants=network-online.target
-After=network-online.target
-ConditionPathExists=|$ONBOARDING_CONFIG_FILE
-ConditionPathExists=|$HIVE_WALLET_CONF
-
-[Service]
-Type=oneshot
-User=root
-UMask=0077
-Environment=CLORE_ONBOARDING_COLOR_SINK=$ONBOARDING_COLOR_SINK
-WorkingDirectory=$ONBOARDING_DIR
-ExecStart=$ONBOARDING_VENV_DIR/bin/python -u clore_onboarding.py --exit-after-register
-ExecStartPost=-$ONBOARDING_CLEANUP_SCRIPT
-SuccessExitStatus=0 42
-TimeoutStartSec=1800
-EOF
-  write_atomic 0644 "$ONBOARDING_TIMER_UNIT" <<EOF
-[Unit]
-Description=CLORE.AI onboarding registration retry
-ConditionPathExists=|$ONBOARDING_CONFIG_FILE
-ConditionPathExists=|$HIVE_WALLET_CONF
-
-[Timer]
-OnBootSec=1min
-OnUnitActiveSec=15min
-RandomizedDelaySec=5min
-Unit=$ONBOARDING_SERVICE
-
-[Install]
-WantedBy=timers.target
-EOF
+  install -m 0644 -- "$ONBOARDING_UNIT_SRC" "$ONBOARDING_UNIT"
+  install -m 0644 -- "$ONBOARDING_TIMER_SRC" "$ONBOARDING_TIMER_UNIT"
   silently systemctl daemon-reload
   task_ok "$ONBOARDING_UNIT + $ONBOARDING_TIMER_UNIT written and systemd reloaded"
 }
 
-write_onboarding_cleanup_script() {
+install_onboarding_cleanup_script() {
   task_start "writing $ONBOARDING_CLEANUP_SCRIPT"
-  write_atomic 0755 "$ONBOARDING_CLEANUP_SCRIPT" <<EOF
-#!/usr/bin/env bash
-[[ -f "$ONBOARDING_PENDING_FILE" ]] && exit 0
-systemctl disable --now $ONBOARDING_TIMER >/dev/null 2>&1 || true
-rm -f -- "$ONBOARDING_UNIT" "$ONBOARDING_TIMER_UNIT"
-rm -rf -- "$ONBOARDING_DIR" "$ONBOARDING_VENV_DIR"
-rm -f -- "$ONBOARDING_COLOR_SINK"
-systemctl daemon-reload >/dev/null 2>&1 || true
-rm -f -- "$ONBOARDING_CLEANUP_SCRIPT"
-exit 0
-EOF
+  install -m 0755 -- "$ONBOARDING_CLEANUP_SRC" "$ONBOARDING_CLEANUP_SCRIPT"
   task_ok "$ONBOARDING_CLEANUP_SCRIPT written"
 }
 
@@ -1416,11 +1345,12 @@ phase_onboarding() {
   onboarding_mode_active || return 0
   sync_onboarding_repo
   install_onboarding_deps
+  require_onboarding_owned_units
   if [[ -n "$ONBOARDING_CONFIG" ]]; then
     write_onboarding_config
   fi
-  write_onboarding_cleanup_script
-  write_onboarding_unit
+  install_onboarding_cleanup_script
+  install_onboarding_unit
   enable_onboarding_service
 }
 
@@ -1504,9 +1434,10 @@ phase_preflight() {
 }
 
 phase_systemd() {
-  write_clore_sh
-  write_service_sh
-  write_systemd_unit
+  require_repo_owned_units
+  install_clore_sh
+  install_systemd_unit
+  rm -f -- "$CLORE_DIR/service.sh"
 }
 
 phase_enable() {
@@ -1565,6 +1496,7 @@ RUNTIME_DIR=$RUNTIME_DIR
 INSTALLER_REPO=$INSTALLER_REPO
 CHANNELS_BASE_URL=$CHANNELS_BASE_URL
 HOSTING_REPO=$HOSTING_REPO
+CLORE_DIR=$CLORE_DIR
 HOSTING_DIR=$CLORE_DIR/hosting
 CHANNEL_FILE=$CHANNEL_FILE
 AGENT_VERSION_FILE=$AGENT_VERSION_FILE
@@ -1573,6 +1505,7 @@ UV_BIN=$UV_BIN
 UV_PYTHON_DIR=$UV_PYTHON_DIR
 VENV_DIR=$VENV_DIR
 SYSTEMD_SERVICE=$SYSTEMD_SERVICE
+SYSTEMD_UNIT=$SYSTEMD_UNIT
 UPDATE_LOG=$UPDATE_LOG
 UPDATE_LOCK=$UPDATE_LOCK_FILE
 INSTALL_LOCK=$LOCK_FILE
@@ -1721,6 +1654,43 @@ sync_agent_repo() {
   return 1
 }
 
+install_agent_file() {
+  local mode=$1 src=$2 dst=$3
+  if [[ ! -f "$src" || -L "$src" ]]; then
+    log "agent checkout is missing $src; keeping the installed $dst"
+    return 0
+  fi
+  if cmp -s "$src" "$dst"; then
+    return 0
+  fi
+  if ! install -m "$mode" -- "$src" "$dst" >>"$UPDATE_LOG" 2>&1; then
+    log "copy of $dst from $src failed"
+    return 1
+  fi
+  log "updated $dst from $src"
+}
+
+sync_agent_units() {
+  local unit_src="$HOSTING_DIR/systemd/clore-hosting.service"
+  local reload_needed=0 failed=0
+  if [[ -f "$unit_src" ]] && ! cmp -s "$unit_src" "$SYSTEMD_UNIT"; then
+    reload_needed=1
+  fi
+  if ! install_agent_file 0755 "$HOSTING_DIR/bin/clore.sh" "$CLORE_DIR/clore.sh"; then
+    failed=1
+  fi
+  if ! install_agent_file 0644 "$unit_src" "$SYSTEMD_UNIT"; then
+    failed=1
+    reload_needed=0
+  fi
+  if (( reload_needed )); then
+    if ! systemctl daemon-reload >>"$UPDATE_LOG" 2>&1; then
+      log "daemon-reload failed; the new unit applies at the next reload or boot"
+    fi
+  fi
+  return "$failed"
+}
+
 update_agent() {
   local tag=$1 commit=$2 current=$3
   if rental_container_running; then
@@ -1735,6 +1705,10 @@ update_agent() {
   if ! (cd "$HOSTING_DIR" && env UV_PYTHON_INSTALL_DIR="$UV_PYTHON_DIR" UV_PROJECT_ENVIRONMENT="$VENV_DIR" \
       "$UV_BIN" sync --frozen --no-dev) >>"$UPDATE_LOG" 2>&1; then
     log "uv sync for agent $tag failed; will retry next tick"
+    return 0
+  fi
+  if ! sync_agent_units; then
+    log "unit sync for agent $tag failed; will retry next tick"
     return 0
   fi
   if rental_container_running; then
