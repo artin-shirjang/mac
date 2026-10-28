@@ -52,12 +52,16 @@ readonly DOCKER_DAEMON_JSON=/etc/docker/daemon.json
 readonly NVIDIA_KEYRING=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
 readonly NVIDIA_LIST=/etc/apt/sources.list.d/nvidia-container-toolkit.list
 
+readonly MODPROBE_CONF_DIR=/etc/modprobe.d
+readonly SCTP_BLOCK_CONF="$MODPROBE_CONF_DIR/clore-sctp-block.conf"
+readonly SCTP_BLOCK_RULE='install sctp /bin/false'
+
 readonly SYSTEMD_SERVICE=clore-hosting.service
 readonly SYSTEMD_UNIT="/etc/systemd/system/$SYSTEMD_SERVICE"
 readonly AGENT_UNIT_SRC="$CLORE_DIR/hosting/systemd/clore-hosting.service"
 readonly AGENT_CLORE_SH_SRC="$CLORE_DIR/hosting/bin/clore.sh"
 
-readonly INSTALLER_VERSION=v5
+readonly INSTALLER_VERSION=v6
 readonly INSTALLER_REPO=https://gitlab.com/cloreai-public/hosting-agent-installer
 readonly CHANNELS_BASE_URL=https://api.clore.ai/channels
 readonly CHANNEL_FILE="$CLORE_DIR/.channel"
@@ -148,6 +152,7 @@ INSTALL_PHASES=(
   "Checking NVIDIA GPU:ensure_nvidia_gpu"
   "Checking NVIDIA driver:ensure_nvidia_driver"
   "Checking iptables NAT backend:ensure_iptables_nat"
+  "Blocking the SCTP kernel module:ensure_sctp_blocked"
   "Installing Docker:install_docker"
   "Installing NVIDIA container runtime:install_nvidia_runtime"
   "Configuring docker for NVIDIA runtime:configure_docker_for_nvidia"
@@ -765,6 +770,27 @@ ensure_iptables_nat() {
     || die "failed to switch iptables to the legacy backend"
   update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy >/dev/null 2>&1 || true
   task_ok "iptables backend switched to legacy (Docker NAT)"
+}
+
+ensure_sctp_blocked() {
+  task_start "checking the sctp kernel module is blocked from loading"
+  if [[ ! -d "$MODPROBE_CONF_DIR" ]]; then
+    warn "$MODPROBE_CONF_DIR does not exist — skipping the sctp module block"
+    return 0
+  fi
+  if [[ -f "$SCTP_BLOCK_CONF" && ! -L "$SCTP_BLOCK_CONF" ]] \
+    && cmp -s -- "$SCTP_BLOCK_CONF" <(printf '%s\n' "$SCTP_BLOCK_RULE"); then
+    task_ok "$SCTP_BLOCK_CONF already blocks sctp — no change needed"
+    return 0
+  fi
+  if ! printf '%s\n' "$SCTP_BLOCK_RULE" | write_atomic 0644 "$SCTP_BLOCK_CONF"; then
+    if (( UPDATER_MODE )); then
+      warn "could not write $SCTP_BLOCK_CONF — skipping the sctp module block, the agent retries it"
+      return 0
+    fi
+    die "could not write $SCTP_BLOCK_CONF — this host cannot block the sctp kernel module; make $MODPROBE_CONF_DIR writable and re-run"
+  fi
+  task_ok "sctp kernel module blocked ($SCTP_BLOCK_CONF)"
 }
 
 install_docker() {
