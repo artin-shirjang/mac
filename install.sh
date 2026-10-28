@@ -1444,10 +1444,11 @@ phase_enable() {
 
 write_atomic() {
   local mode="$1" target="$2" tmp
-  tmp="$(mktemp "$(dirname -- "$target")/.clore-tmp.XXXXXX")"
-  cat > "$tmp"
-  chmod "$mode" "$tmp"
-  mv -f -- "$tmp" "$target"
+  tmp="$(mktemp "$(dirname -- "$target")/.clore-tmp.XXXXXX")" || return
+  if ! { cat > "$tmp" && chmod "$mode" "$tmp" && mv -f -- "$tmp" "$target"; }; then
+    rm -f -- "$tmp"
+    return 1
+  fi
 }
 
 normalize_channel() {
